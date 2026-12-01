@@ -241,10 +241,10 @@
 <polygon fill="none" stroke="#449d44" points="1010.38,-41 1010.38,-89 1392.12,-89 1392.12,-41 1010.38,-41"/>
 <text xml:space="preserve" text-anchor="start" x="1047.5" y="-73.55" font-family="Helvetica,sans-Serif" font-size="11.00"> &#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text>
 <text xml:space="preserve" text-anchor="start" x="1119.5" y="-73.55" font-family="Helvetica,sans-Serif" font-weight="bold" font-size="11.00" fill="#c0392b">broader</text>
-<text xml:space="preserve" text-anchor="start" x="1160.75" y="-73.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#c0392b"> &#160;(skos:broader)</text>
+<text xml:space="preserve" text-anchor="start" x="1160.75" y="-73.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#c0392b"> &#160;(skos:narrower)</text>
 <text xml:space="preserve" text-anchor="start" x="1041.5" y="-62.55" font-family="Helvetica,sans-Serif" font-size="11.00"> &#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text>
 <text xml:space="preserve" text-anchor="start" x="1113.5" y="-62.55" font-family="Helvetica,sans-Serif" font-weight="bold" font-size="11.00" fill="#c0392b">narrower</text>
-<text xml:space="preserve" text-anchor="start" x="1160.75" y="-62.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#c0392b"> &#160;(skos:narrower)</text>
+<text xml:space="preserve" text-anchor="start" x="1160.75" y="-62.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#c0392b"> &#160;(skos:broader)</text>
 <text xml:space="preserve" text-anchor="start" x="1016.38" y="-51.55" font-family="Helvetica,sans-Serif" font-size="11.00"> &#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text>
 <text xml:space="preserve" text-anchor="start" x="1088.38" y="-51.55" font-family="Helvetica,sans-Serif" font-weight="bold" font-size="11.00" fill="#c0392b">relatedTo</text>
 <text xml:space="preserve" text-anchor="start" x="1136.38" y="-51.55" font-family="Helvetica,sans-Serif" font-size="11.00" fill="#c0392b"> &#160;(skos:related)</text>
