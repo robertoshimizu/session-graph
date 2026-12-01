@@ -274,6 +274,25 @@ def _upload_increment(graph, output_file: Path) -> None:
         )
 
 
+def _add_stored_wikidata_links(graph) -> None:
+    """Copy the Wikidata links the session's entities already have in Fuseki.
+
+    The linker skips entities that already have a link, so an entity spelled
+    differently in another session ("front end", "front-end") keeps one ID.
+    """
+    from rdflib import RDF
+    from rdflib.namespace import OWL
+
+    from pipeline.common import DEVKG
+    from pipeline.load_fuseki import find_existing_wikidata_links
+
+    entities = list(graph.subjects(RDF.type, DEVKG.Entity))
+    for entity, wikidata in find_existing_wikidata_links(
+        FUSEKI_URL, FUSEKI_DATASET, entities, auth=FUSEKI_AUTH
+    ):
+        graph.add((entity, OWL.sameAs, wikidata))
+
+
 def process_message(body: bytes) -> None:
     """Process a single pipeline job."""
     msg = json.loads(body)
@@ -360,6 +379,7 @@ def process_message(body: bytes) -> None:
         if os.environ.get("DEVKG_SKIP_LINKING", "").lower() not in ("1", "true", "yes"):
             try:
                 from pipeline.link_entities import link_entities_into_graph
+                _add_stored_wikidata_links(graph)
                 link_trace_metadata = _derive_link_metadata(container_path, session_id)
                 link_stats = link_entities_into_graph(
                     graph, trace_metadata=link_trace_metadata
