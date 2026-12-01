@@ -5,7 +5,7 @@ are judged by the local decision model clef-flash (Ollama /v1/systemone). If the
 two are the same concept, the new entity is merged into the existing one and its
 spelling becomes skos:altLabel; otherwise nothing changes.
 
-Labels with the same normalized word set are "same" without a model call. Every
+Labels with the same words in the same order are "same" without a model call. Every
 other pair is decided by the model, given each entity's facts from the graph.
 """
 
@@ -53,30 +53,9 @@ QUESTIONS = {
         },
     },
 }
-_TOKEN_MAP = {"one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "db": "database"}
-_FILLER = {"layer", "the", "a", "an"}
-
-
 def _words(label: str) -> list[str]:
+    """The label's words in order, lowercased; only case and separators are ignored."""
     return [t for t in re.split(r"[^a-z0-9]+", label.lower()) if t]
-
-
-def _token_list(label: str) -> list[str]:
-    out = []
-    for t in _words(label):
-        if t in _FILLER:
-            continue
-        t = _TOKEN_MAP.get(t, t)
-        if len(t) > 3 and t.endswith("ies"):
-            t = t[:-3] + "y"
-        elif len(t) > 3 and t.endswith("s") and not t.endswith("ss"):
-            t = t[:-1]
-        out.append(t)
-    return out
-
-
-def _tokens(label: str) -> frozenset[str]:
-    return frozenset(_token_list(label))
 
 
 def graph_facts(graph: Graph, entity: URIRef) -> list[str]:
@@ -132,7 +111,7 @@ def _ask(new: dict, existing: dict) -> float:
 
 def judge(new_label: str, new_facts: list[str], existing_label: str, existing_facts: list[str]) -> bool:
     """True if the new entity is the same concept as the existing one."""
-    if _tokens(new_label) == _tokens(existing_label):
+    if _words(new_label) == _words(existing_label):
         return True
     p = _ask({"label": new_label, "facts": new_facts}, {"label": existing_label, "facts": existing_facts})
     return p >= SAME_THRESHOLD

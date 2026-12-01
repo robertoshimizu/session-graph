@@ -14,15 +14,26 @@ def no_model(*args, **kwargs):
 
 
 @pytest.mark.parametrize("new, existing", [
-    ("three-level cache", "3-level cache"),
-    ("auth db", "auth database"),
-    ("semantic cache layer", "semantic cache"),
-    ("databases", "database"),
+    ("front-end", "front end"),
+    ("Write_Test", "write test"),
 ])
-def test_spelling_variants_are_same_without_the_model(monkeypatch, new, existing):
+def test_same_words_are_same_without_the_model(monkeypatch, new, existing):
     monkeypatch.setattr(entity_resolution, "_ask", no_model)
 
     assert entity_resolution.judge(new, [], existing, [])
+
+
+@pytest.mark.parametrize("new, existing", [
+    ("machine state", "state machine"),
+    ("link layer", "link"),
+    ("dashboards", "dashboard"),
+])
+def test_other_labels_go_to_the_model(monkeypatch, new, existing):
+    asked = []
+    monkeypatch.setattr(entity_resolution, "_ask", lambda *a: asked.append(a) or 0.0)
+
+    assert not entity_resolution.judge(new, [], existing, [])
+    assert asked
 
 
 
