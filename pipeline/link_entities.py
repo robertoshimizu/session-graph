@@ -651,7 +651,7 @@ def _agentic_link_one(
 ) -> tuple:
     """Call the agentic linker for a single entity. Thread-safe (no shared state).
 
-    ``trace_metadata`` is forwarded to the linker run as LangSmith provenance.
+    ``trace_metadata`` is forwarded to the linker run as Langfuse provenance.
 
     Returns (label, qid, confidence, description, reasoning, elapsed) or
     (label, None, 0.0, None, error_msg, 0.0) on failure.

@@ -5,6 +5,7 @@ All notable changes to session-graph are documented here.
 ## [Unreleased]
 
 ### Changed
+- Triple extraction and Wikidata linking now use Langfuse. Traces include model usage, timings, tool calls, and provenance. Raw inputs, outputs, and error messages are excluded from export.
 - Default Fireworks model is now `accounts/fireworks/models/glm-5p3-flash` for both triple extraction and Wikidata linking (`.env.example`, the linker's built-in default, the benchmark candidate list, README). It has not been run through the benchmark script yet.
 
 ### Fixed

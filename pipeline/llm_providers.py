@@ -2,14 +2,16 @@
 
 ``get_provider`` remains the project-level adapter for provider selection and
 configuration policy. The returned object is a native LangChain
-``BaseChatModel`` supporting ``invoke()``, ``stream()``, ``batch()``, async
-methods, and automatic LangSmith tracing.
+``BaseChatModel`` supporting ``invoke()``, ``stream()``, ``batch()``, and async
+methods.
 """
 
 from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -17,8 +19,82 @@ from dotenv import load_dotenv
 
 if TYPE_CHECKING:
     from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.runnables import RunnableConfig
+    from langfuse import Langfuse
+    from langfuse.types import MaskOtelSpansParams, MaskOtelSpansResult
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
+_TRACE_METADATA = {
+    "source_platform", "session_id", "message_id", "source_file", "project",
+    "attempt", "input_chars", "benchmark_candidate", "ls_provider", "ls_model_name",
+}
+_TRACE_ATTRIBUTES = {
+    "session.id", "langfuse.trace.name", "langfuse.trace.tags",
+    "langfuse.observation.type", "langfuse.observation.level",
+    "langfuse.observation.model.name", "langfuse.observation.usage_details",
+    "langfuse.observation.cost_details", "langfuse.observation.completion_start_time",
+    "langfuse.environment", "langfuse.release",
+} | {
+    f"langfuse.{scope}.metadata.{key}"
+    for scope in ("trace", "observation")
+    for key in _TRACE_METADATA
+}
+
+
+def _mask_trace_spans(*, params: MaskOtelSpansParams) -> MaskOtelSpansResult:
+    from langfuse.types import MaskOtelSpansResult, OtelSpanPatch
+
+    patches = {}
+    for span_id, span in params.spans.items():
+        replacements = {}
+        if span.name == "devkg.wikidata_linking":
+            replacements["langfuse.observation.type"] = "agent"
+        patches[span_id] = OtelSpanPatch(
+            delete_attributes=list(span.attributes.keys() - _TRACE_ATTRIBUTES),
+            set_attributes=replacements,
+        )
+    return MaskOtelSpansResult(span_patches=patches)
+
+
+def get_langfuse_client() -> Langfuse | None:
+    if os.getenv("LANGFUSE_TRACING_ENABLED", "true").lower() == "false" or not (
+        os.getenv("LANGFUSE_PUBLIC_KEY") and os.getenv("LANGFUSE_SECRET_KEY")
+    ):
+        return None
+
+    from langfuse import Langfuse
+    from langfuse.span_filter import is_langfuse_span
+
+    # The SDK processes media attachments before applying the export mask.
+    os.environ["LANGFUSE_MEDIA_UPLOAD_ENABLED"] = "false"
+    return Langfuse(mask_otel_spans=_mask_trace_spans, should_export_span=is_langfuse_span)
+
+
+@contextmanager
+def traced_model_call(
+    name: str, tags: list[str], metadata: dict[str, object],
+) -> Iterator[RunnableConfig]:
+    from langsmith import tracing_context
+
+    config: RunnableConfig = {"run_name": name, "tags": tags, "metadata": metadata}
+    # Existing LangSmith environment variables can still activate LangChain's built-in tracer.
+    with tracing_context(enabled=False):
+        if get_langfuse_client() is None:
+            yield config
+            return
+
+        from langfuse import propagate_attributes
+        from langfuse.langchain import CallbackHandler
+
+        config["metadata"] = {key: value for key, value in metadata.items() if key in _TRACE_METADATA}
+        config["callbacks"] = [CallbackHandler()]
+        session = metadata.get("session_id")
+        with propagate_attributes(
+            trace_name=name, tags=tags, session_id=session if isinstance(session, str) else None,
+        ):
+            yield config
+
 
 _PROVIDER_IDS = {
     "gemini": "google_genai",

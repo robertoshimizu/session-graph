@@ -282,8 +282,8 @@ bash tests/test_integration.sh
 
 ## Key Design Decisions
 
-- **LangChain-native providers**: `get_provider()` retains DevKG's provider selection, defaults, and Vertex configuration policy but delegates construction to `init_chat_model()` and returns a native `BaseChatModel`. Triple extraction and the linker use standard `invoke()` calls; Gemini, OpenAI, Anthropic, Fireworks, and Ollama share LangSmith's built-in tracing path.
-- **LangSmith provenance schema**: Extraction runs are named `devkg.triple_extraction`; linker runs are named `devkg.wikidata_linking`. DevKG metadata uses `source_platform`, `session_id`, `message_id`, `source_file`, and `project`, plus `platform:<name>` tags. Model identity relies on LangSmith's canonical `ls_provider` and `ls_model_name` fields rather than duplicate application metadata.
+- **LangChain-native providers**: `get_provider()` retains DevKG's provider selection, defaults, and Vertex configuration policy. It delegates construction to `init_chat_model()` and returns a native `BaseChatModel`. Triple extraction and linking attach Langfuse callbacks to their `invoke()` calls.
+- **Langfuse trace provenance**: `devkg.triple_extraction` and `devkg.wikidata_linking` carry available `source_platform`, `session_id`, `message_id`, `source_file`, and `project` metadata. Exports keep timing, model identity, usage, and error level. Raw trace inputs and outputs are excluded.
 - **Assistant-only extraction**: Only assistant messages are sent to the LLM for triple extraction. User messages are short prompts with no extractable knowledge.
 - **Closed-world predicate vocabulary**: 24 predicates defined as OWL ObjectProperties. LLM is constrained to this set; any deviation is fuzzy-matched to the closest predicate (fallback: `relatedTo`). Prompt includes wrong/correct examples to keep `relatedTo` usage under 1%.
 - **Dual storage**: Direct edges for fast traversal + reified `KnowledgeTriple` nodes for provenance (links back to source message + session).

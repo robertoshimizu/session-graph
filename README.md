@@ -379,7 +379,7 @@ RDF is an ISO standard (W3C). Your data is portable. You can move it to any trip
 
 ## Provider Support
 
-session-graph keeps `get_provider()` as its configuration adapter while returning native LangChain chat models. Every provider therefore supports the standard `invoke()`, `stream()`, `batch()`, and async interfaces plus automatic LangSmith tracing.
+session-graph keeps `get_provider()` as its configuration adapter while returning native LangChain chat models. Every provider supports the standard `invoke()`, `stream()`, `batch()`, and async interfaces. Triple extraction and agentic Wikidata linking use Langfuse callbacks.
 
 | Provider | Triple Extraction | Entity Linking | Batch Processing |
 |----------|-------------------|----------------|------------------|
@@ -396,15 +396,15 @@ Configure your provider in `.env`:
 LLM_PROVIDER=gemini       # gemini, openai, anthropic, fireworks, or ollama
 LLM_MODEL=gemini-2.5-flash
 
-# Optional native LangSmith telemetry:
-LANGSMITH_TRACING=true
-LANGSMITH_API_KEY=your-key
-LANGSMITH_PROJECT=devkg
+# Optional Langfuse telemetry:
+LANGFUSE_PUBLIC_KEY=
+LANGFUSE_SECRET_KEY=
+LANGFUSE_BASE_URL=https://cloud.langfuse.com
 ```
 
 Fireworks requires an explicit model ID in `LLM_MODEL`. The default is `accounts/fireworks/models/glm-5p3-flash` ($0.15/$0.50 per M tokens as of November 2026), which is used for both triple extraction and Wikidata linking. It replaced `gpt-oss-120b`, which Fireworks decommissioned in November 2026, and has not yet been run through the benchmark script (`_scripts/benchmark_models.py`). Gemini uses Vertex AI automatically when `GOOGLE_CLOUD_PROJECT` or `ANTHROPIC_VERTEX_PROJECT_ID` is configured; otherwise it uses the Gemini API key.
 
-LangSmith extraction and Wikidata-linking runs use stable names (`devkg.triple_extraction`, `devkg.wikidata_linking`) and filterable provenance metadata: `source_platform`, `session_id`, `message_id`, `source_file`, and `project`. Model identity uses LangSmith's canonical `ls_provider` and `ls_model_name` fields; platform tags use `platform:<name>`.
+Langfuse traces use `devkg.triple_extraction` and `devkg.wikidata_linking` as their names. They capture model identity, token usage when the provider reports it, timing, tool calls, and available platform, session, message, source-path, and project metadata. The export excludes raw inputs, outputs, and error messages. Set `LANGFUSE_TRACING_ENABLED=false` to disable tracing.
 
 ## Example SPARQL Queries
 

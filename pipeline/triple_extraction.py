@@ -20,6 +20,8 @@ import sqlite3
 import sys
 from pathlib import Path
 
+from pipeline.llm_providers import traced_model_call
+
 
 # Global counter for truncation events across the pipeline run
 truncation_count = 0
@@ -540,7 +542,7 @@ def extract_triples_gemini(
     Args:
         model: A LangChain chat model supporting ``invoke()``.
         text: The text to extract triples from.
-        trace_metadata: Optional provenance fields attached to the LangSmith run.
+        trace_metadata: Optional provenance fields attached to the Langfuse run.
 
     Returns:
         A list of normalized triple dicts, each with 'subject', 'predicate', 'object'.
@@ -564,14 +566,8 @@ def extract_triples_gemini(
             if source_platform := metadata.get("source_platform"):
                 tags.append(f"platform:{source_platform}")
 
-            response = model.invoke(
-                prompt,
-                config={
-                    "run_name": "devkg.triple_extraction",
-                    "tags": tags,
-                    "metadata": metadata,
-                },
-            )
+            with traced_model_call("devkg.triple_extraction", tags, metadata) as config:
+                response = model.invoke(prompt, config=config)
             raw = response.text.strip()
         except Exception as e:
             print(f"[triple_extraction] API error (attempt {attempt + 1}): {e}", file=sys.stderr)

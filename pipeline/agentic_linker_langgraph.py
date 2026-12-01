@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 from langchain_core.tools import tool
 from langgraph.prebuilt import create_react_agent
 
-from pipeline.llm_providers import get_provider, resolve_provider_name
+from pipeline.llm_providers import get_provider, resolve_provider_name, traced_model_call
 
 # Load .env from project root
 load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env'))
@@ -198,7 +198,7 @@ def link_entity(
 
     Reuses a shared model instance; agent state is per-invocation
     (no leakage between entities).
-    Optional provenance metadata is attached to the LangSmith agent run.
+    Optional provenance metadata is attached to the Langfuse agent run.
     Returns (WikidataMatch, elapsed_seconds).
     """
     agent = create_linker_agent()
@@ -212,14 +212,8 @@ def link_entity(
     if source_platform := metadata.get("source_platform"):
         tags.append(f"platform:{source_platform}")
 
-    result = agent.invoke(
-        {"messages": [("user", user_message)]},
-        config={
-            "run_name": "devkg.wikidata_linking",
-            "tags": tags,
-            "metadata": metadata,
-        },
-    )
+    with traced_model_call("devkg.wikidata_linking", tags, metadata) as config:
+        result = agent.invoke({"messages": [("user", user_message)]}, config=config)
 
     elapsed = time.time() - start
 

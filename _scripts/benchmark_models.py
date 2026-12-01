@@ -5,8 +5,8 @@ Runs the 4 real assistant messages (Claude, pi, Codex, Cursor) through:
   1. Triple extraction — records triple count + sample per model per message.
   2. Wikidata linking — records QID + latency per model per message.
 
-LangSmith traces are tagged `benchmark` + `model:<name>` so runs are filterable
-in the UI. Uses the project's configured LANGCHAIN_PROJECT (do not override).
+Langfuse observations include the `benchmark_candidate` metadata field so runs
+are filterable by model candidate.
 
 Results are saved incrementally to _scripts/benchmark_results.json so partial
 results survive an abort.
@@ -36,11 +36,7 @@ sys.path.insert(0, str(REPO))
 from dotenv import load_dotenv
 load_dotenv(REPO / ".env")
 
-# Tracing on by default; user can disable via env
-os.environ.setdefault("LANGSMITH_TRACING", "true")
-os.environ.setdefault("LANGCHAIN_TRACING_V2", "true")
-
-from pipeline.llm_providers import get_provider, reset_extraction_model  # noqa: E402
+from pipeline.llm_providers import get_langfuse_client, get_provider, reset_extraction_model  # noqa: E402
 import pipeline.agentic_linker_langgraph as linker  # noqa: E402
 from pipeline.triple_extraction import extract_triples_gemini  # noqa: E402
 
@@ -455,12 +451,8 @@ def main():
         results["candidates"].append(entry)
         save_results(results)  # incremental save
 
-    # Flush tracers so LangSmith receives everything
-    try:
-        from langchain_core.tracers.langchain import wait_for_all_tracers
-        wait_for_all_tracers()
-    except Exception:
-        pass
+    if (langfuse := get_langfuse_client()) is not None:
+        langfuse.flush()
 
     print(f"\n{'='*70}")
     print(f"DONE. Results saved to {RESULTS_PATH}")
