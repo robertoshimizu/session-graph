@@ -19,7 +19,7 @@ import argparse
 from pathlib import Path
 
 from pipeline.common import (
-    PROV, DEVKG,
+    PROV, DEVKG, DATA,
     create_graph, create_session_node, create_developer_node,
     create_model_node, create_message_node, create_project_node,
     add_triples_to_graph,
@@ -44,8 +44,38 @@ def detect_project(jsonl_path: str) -> str | None:
     return None
 
 
-def build_graph(jsonl_path: str, skip_extraction: bool = False, model=None, developer: str = "developer"):
-    """Parse a JSONL file and build an RDF graph."""
+def list_message_ids(jsonl_path: str) -> list[str]:
+    """Return the message IDs build_graph would assign, in file order."""
+    ids = []
+    with open(jsonl_path, "r") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if entry.get("type") not in ("user", "assistant"):
+                continue
+            ids.append(entry.get("uuid", f"unknown-{len(ids)}"))
+    return ids
+
+
+def build_graph(
+    jsonl_path: str,
+    skip_extraction: bool = False,
+    model=None,
+    developer: str = "developer",
+    known_message_ids: set[str] | None = None,
+):
+    """Parse a JSONL file and build an RDF graph.
+
+    known_message_ids: message UUIDs already stored in the triplestore. Those
+    messages get no node, no extraction and no triples; they are only tracked
+    so a new message can still link to one of them as its parent. None (the
+    default) processes every message.
+    """
     g = create_graph()
 
     session_id = None
@@ -104,10 +134,18 @@ def build_graph(jsonl_path: str, skip_extraction: bool = False, model=None, deve
     assistant_count = 0
     triple_count = 0
     cache_hits = 0
+    skipped_count = 0
 
     for i, entry in enumerate(entries):
         entry_type = entry["type"]
         uuid = entry.get("uuid", f"unknown-{i}")
+
+        # Already in the triplestore: keep its URI for parent links, add nothing
+        if known_message_ids is not None and uuid in known_message_ids:
+            uuid_to_uri[uuid] = DATA[f"message/{uuid}"]
+            skipped_count += 1
+            continue
+
         parent_uuid = entry.get("parentUuid")
         timestamp = entry.get("timestamp")
         message = entry.get("message", {})
@@ -181,8 +219,9 @@ def build_graph(jsonl_path: str, skip_extraction: bool = False, model=None, deve
                 print(f"  [{i+1}/{len(entries)}] {len(triples)} triples {label}", file=sys.stderr)
 
     cache_msg = f", {cache_hits} cache hits" if cache_hits else ""
+    skip_msg = f", {skipped_count} already stored (skipped)" if skipped_count else ""
     print(f"  Processed: {user_count} user messages, {assistant_count} assistant messages, "
-          f"{triple_count} knowledge triples{cache_msg}", file=sys.stderr)
+          f"{triple_count} knowledge triples{cache_msg}{skip_msg}", file=sys.stderr)
 
     return g
 

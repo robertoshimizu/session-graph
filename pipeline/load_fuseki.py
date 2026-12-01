@@ -13,6 +13,10 @@ import argparse
 from pathlib import Path
 
 import requests
+from rdflib import Literal, URIRef
+from rdflib.namespace import DCTERMS, XSD
+
+from pipeline.common import DATA, DEVKG
 
 FUSEKI_URL = "http://localhost:3030"
 DATASET = "devkg"
@@ -92,6 +96,72 @@ def count_triples(fuseki_url: str, dataset: str, auth: tuple[str, str] | None = 
     except (requests.RequestException, ValueError, KeyError):
         pass
     return None
+
+
+def find_existing_message_ids(
+    fuseki_url: str,
+    dataset: str,
+    message_ids: list[str],
+    auth: tuple[str, str] | None = None,
+    batch_size: int = 500,
+) -> set[str]:
+    """Return the subset of message_ids whose message node is already in the dataset.
+
+    Raises requests.RequestException if Fuseki cannot answer: the caller must
+    not treat a failed lookup as "nothing exists".
+    """
+    prefix = str(DATA) + "message/"
+    existing: set[str] = set()
+    unique_ids = list(dict.fromkeys(message_ids))
+
+    for start in range(0, len(unique_ids), batch_size):
+        batch = unique_ids[start:start + batch_size]
+        values = " ".join(DATA[f"message/{msg_id}"].n3() for msg_id in batch)
+        query = (
+            f"SELECT DISTINCT ?m WHERE {{ VALUES ?m {{ {values} }} "
+            f"?m <{DEVKG.usedInSession}> ?s }}"
+        )
+        resp = requests.post(
+            f"{fuseki_url}/{dataset}/sparql",
+            data={"query": query},
+            headers={"Accept": "application/sparql-results+json"},
+            timeout=30,
+            auth=auth,
+        )
+        resp.raise_for_status()
+        for binding in resp.json()["results"]["bindings"]:
+            existing.add(binding["m"]["value"][len(prefix):])
+
+    return existing
+
+
+def replace_session_end_time(
+    fuseki_url: str,
+    dataset: str,
+    session_uri: str,
+    modified: str,
+    auth: tuple[str, str] | None = None,
+) -> None:
+    """Remove every dcterms:modified value of the session earlier than `modified`.
+
+    Uploads only add triples, so each incremental upload would otherwise leave
+    the previous end time next to the new one. The comparison is by date-time
+    value, not by text: Fuseki may store a timestamp in a different textual
+    form than the one uploaded. Raises on failure.
+    """
+    session = URIRef(session_uri).n3()
+    update = (
+        f"DELETE {{ {session} <{DCTERMS.modified}> ?old }} "
+        f"WHERE {{ {session} <{DCTERMS.modified}> ?old . "
+        f"FILTER(?old < {Literal(modified, datatype=XSD.dateTime).n3()}) }}"
+    )
+    resp = requests.post(
+        f"{fuseki_url}/{dataset}/update",
+        data={"update": update},
+        timeout=30,
+        auth=auth,
+    )
+    resp.raise_for_status()
 
 
 def main():

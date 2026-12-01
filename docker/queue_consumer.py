@@ -214,6 +214,66 @@ def _derive_link_metadata(container_path: str, session_id: str) -> dict:
     }
 
 
+def merge_into_session_file(increment, output_file: Path) -> None:
+    """Add a session's new triples to its Turtle file on disk, keeping one end time."""
+    from rdflib import Graph, RDF
+    from rdflib.namespace import DCTERMS
+
+    from pipeline.common import DEVKG
+
+    if not output_file.exists():
+        log("INFO", f"  no Turtle file yet for {output_file.stem}: writing only the new messages")
+        write_turtle_atomic(increment, output_file)
+        return
+
+    merged = Graph()
+    merged.parse(output_file, format="turtle")
+    for session_uri in increment.subjects(RDF.type, DEVKG.Session):
+        if increment.value(session_uri, DCTERMS.modified) is not None:
+            merged.remove((session_uri, DCTERMS.modified, None))
+    merged += increment
+    write_turtle_atomic(merged, output_file)
+
+
+def _upload_increment(graph, output_file: Path) -> None:
+    """Store a graph holding only a session's new messages.
+
+    The Turtle file on disk is updated first, then Fuseki. If the upload fails,
+    the file is put back as it was, so file and Fuseki stay in step and the
+    next run starts clean. Raises if the upload or the end-time update fails.
+    """
+    from rdflib import RDF
+    from rdflib.namespace import DCTERMS
+
+    from pipeline.common import DEVKG
+    from pipeline.load_fuseki import replace_session_end_time, upload_turtle
+
+    previous = output_file.read_bytes() if output_file.exists() else None
+    merge_into_session_file(graph, output_file)
+
+    increment_file = output_file.with_name(f".{output_file.stem}.increment.ttl")
+    write_turtle_atomic(graph, increment_file)
+    try:
+        if not upload_turtle(FUSEKI_URL, FUSEKI_DATASET, str(increment_file), auth=FUSEKI_AUTH):
+            raise RuntimeError(f"Fuseki upload failed for {output_file.stem}")
+    except Exception:
+        # Fuseki did not get the new messages: put the file back as it was
+        if previous is None:
+            output_file.unlink(missing_ok=True)
+        else:
+            output_file.write_bytes(previous)
+        raise
+    finally:
+        increment_file.unlink(missing_ok=True)
+
+    session_uri = next(graph.subjects(RDF.type, DEVKG.Session), None)
+    modified = graph.value(session_uri, DCTERMS.modified) if session_uri else None
+    if modified is not None:
+        replace_session_end_time(
+            FUSEKI_URL, FUSEKI_DATASET, str(session_uri), str(modified), auth=FUSEKI_AUTH
+        )
+
+
 def process_message(body: bytes) -> None:
     """Process a single pipeline job."""
     msg = json.loads(body)
@@ -264,6 +324,9 @@ def process_message(body: bytes) -> None:
     def _run_devkg():
         nonlocal devkg_triple_count
 
+        # Claude Code sessions are ingested incrementally: only messages that
+        # are not yet in Fuseki are parsed, extracted and uploaded.
+        incremental = False
         if "/cursor-sessions/" in container_path or ".cursor/projects" in container_path:
             from pipeline.cursor_to_rdf import build_graph
         elif "/pi-sessions/" in container_path or ".pi/agent/sessions" in container_path:
@@ -272,10 +335,34 @@ def process_message(body: bytes) -> None:
             from pipeline.codex_to_rdf import build_graph
         else:
             from pipeline.jsonl_to_rdf import build_graph
+            incremental = True
 
         from pipeline.load_fuseki import ensure_dataset, upload_turtle
 
-        graph = build_graph(container_path, skip_extraction=False, model=model)
+        ensure_dataset(FUSEKI_URL, FUSEKI_DATASET, auth=FUSEKI_AUTH)
+
+        known_ids: set[str] = set()
+        if incremental:
+            from pipeline.jsonl_to_rdf import list_message_ids
+            from pipeline.load_fuseki import find_existing_message_ids
+
+            all_ids = list_message_ids(container_path)
+            # Raises if Fuseki cannot answer: a failed lookup must fail the job,
+            # never fall back to re-uploading the whole session.
+            known_ids = find_existing_message_ids(
+                FUSEKI_URL, FUSEKI_DATASET, all_ids, auth=FUSEKI_AUTH
+            )
+            log("INFO", f"  messages: {len(set(all_ids) - known_ids)} new, {len(known_ids)} already stored")
+            if all_ids and set(all_ids) <= known_ids:
+                log("DONE", "  devkg: no new messages, nothing uploaded")
+                return
+
+        if known_ids:
+            graph = build_graph(
+                container_path, skip_extraction=False, model=model, known_message_ids=known_ids
+            )
+        else:
+            graph = build_graph(container_path, skip_extraction=False, model=model)
 
         if os.environ.get("DEVKG_SKIP_LINKING", "").lower() not in ("1", "true", "yes"):
             try:
@@ -296,12 +383,15 @@ def process_message(body: bytes) -> None:
             except Exception as e:
                 log("WARN", f"  wikidata linking failed (continuing): {e}")
 
-        write_turtle_atomic(graph, output_file)
         devkg_triple_count = len(graph)
 
-        ensure_dataset(FUSEKI_URL, FUSEKI_DATASET, auth=FUSEKI_AUTH)
-        upload_turtle(FUSEKI_URL, FUSEKI_DATASET, str(output_file), auth=FUSEKI_AUTH)
-        log("DONE", f"  devkg: {devkg_triple_count} triples -> {output_file}")
+        if known_ids:
+            _upload_increment(graph, output_file)
+            log("DONE", f"  devkg: {devkg_triple_count} new triples uploaded")
+        else:
+            write_turtle_atomic(graph, output_file)
+            upload_turtle(FUSEKI_URL, FUSEKI_DATASET, str(output_file), auth=FUSEKI_AUTH)
+            log("DONE", f"  devkg: {devkg_triple_count} triples -> {output_file}")
 
     _run_devkg()  # raises on failure — devkg failure is fatal for the job
 
