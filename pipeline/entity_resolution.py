@@ -1,18 +1,12 @@
 """Resolve new entities against existing ones before upload.
 
 For each entity that is not in the entity index yet, the nearest existing labels
-are judged by the local decision model clef-flash (Ollama /v1/systemone):
+are judged by the local decision model clef-flash (Ollama /v1/systemone). If the
+two are the same concept, the new entity is merged into the existing one and its
+spelling becomes skos:altLabel; otherwise nothing changes.
 
-- same      -> the new entity is merged into the existing one; its spelling becomes skos:altLabel
-- narrower  -> new skos:broader existing
-- broader   -> existing skos:broader new
-- different -> nothing
-
-Deterministic cases are decided in code, as the decision-model docs advise:
-pure spelling variants are "same" without a model call, a label that only adds
-words to the other is never "same", and a thing is never a kind of an activity.
-Thresholds were fixed on a labelled cache cluster and checked on an unseen
-database cluster (0 false merges in 108 pairs).
+Labels with the same normalized word set are "same" without a model call. Every
+other pair is decided by the model, given each entity's facts from the graph.
 """
 
 from __future__ import annotations
@@ -31,47 +25,31 @@ from pipeline.common import DEVKG
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 JUDGE_MODEL = os.environ.get("DEVKG_JUDGE_MODEL", "clef-flash")
-SYNONYM_THRESHOLD = 0.8
-KIND_THRESHOLD = 0.65
-KIND_GAP = 0.2
+FUSEKI_URL = os.environ.get("FUSEKI_URL", "http://localhost:3030")
+FUSEKI_DATASET = os.environ.get("FUSEKI_DATASET", "devkg")
+FUSEKI_AUTH = (os.environ.get("FUSEKI_USER", "admin"), os.environ.get("FUSEKI_PASS", "admin"))
+SAME_THRESHOLD = 0.8
 CANDIDATES = 5
 MIN_SIMILARITY = 0.6
 DEFAULT_MAX_JUDGE_CALLS = 50
+MAX_FACTS = 5
 
 POLICY = (
-    "Concept names come from a software-development knowledge graph. "
-    "Two names are the same concept only if either could replace the other in any sentence: they differ only in "
-    "spelling, hyphenation, abbreviation, plural or word order, or one adds the word 'layer'. "
-    "A thing and its activity, design, configuration, operation, contents, cached data or pipeline are different "
-    "concepts. A name is a kind of another only if every instance of it is an instance of the other; a part, an "
-    "operation, or something that uses or stores it is not a kind."
+    "Concept names come from a software-development knowledge graph. Each entity has a `label` and `facts`: "
+    "relations it has in the graph, which show what the label refers to here. "
+    "Two entities are the same concept only if either label could replace the other in any sentence: they differ "
+    "only in spelling, hyphenation, abbreviation, plural or word order, or one adds the word 'layer'. "
+    "A thing and its activity, design, configuration, operation, contents, cached data, pipeline, kind or part "
+    "are different concepts."
 )
-_NOT_KIND = ("it is unrelated, the same thing, more general, or a part, operation, configuration, design, "
-             "contents or user of it")
 QUESTIONS = {
-    "synonym": {
+    "same": {
         "type": "noul",
-        "instructions": "Under `policy`, are `new_label` and `existing_label` two names for one and the same thing?",
+        "instructions": "Under `policy`, are `new` and `existing` the same concept?",
         "criteria": {
-            "true": "They are synonyms: the same thing under two names.",
-            "false": "They are different things, or one is a kind, part, activity, design, configuration, "
-                     "operation, contents or pipeline of the other.",
-        },
-    },
-    "new_kind": {
-        "type": "noul",
-        "instructions": "Under `policy`, is `new_label` a type of `existing_label`?",
-        "criteria": {
-            "true": "Every `new_label` is an `existing_label`: it is a subtype or specific variety of it.",
-            "false": f"`new_label` is not a subtype of `existing_label`: {_NOT_KIND}.",
-        },
-    },
-    "existing_kind": {
-        "type": "noul",
-        "instructions": "Under `policy`, is `existing_label` a type of `new_label`?",
-        "criteria": {
-            "true": "Every `existing_label` is a `new_label`: it is a subtype or specific variety of it.",
-            "false": f"`existing_label` is not a subtype of `new_label`: {_NOT_KIND}.",
+            "true": "They are one and the same concept under two names.",
+            "false": "They are different concepts, including when one is a kind, part, activity, design, "
+                     "configuration, operation, contents or pipeline of the other.",
         },
     },
 }
@@ -101,45 +79,63 @@ def _tokens(label: str) -> frozenset[str]:
     return frozenset(_token_list(label))
 
 
-def _is_activity(label: str) -> bool:
-    words = _words(label)
-    return bool(words) and len(words[-1]) >= 6 and words[-1].endswith("ing")
+def graph_facts(graph: Graph, entity: URIRef) -> list[str]:
+    """Up to MAX_FACTS 'subject predicate object' relations of the entity in this session graph."""
+    facts = []
+    for s, p, o in list(graph.triples((entity, None, None))) + list(graph.triples((None, None, entity))):
+        if not str(p).startswith(str(DEVKG)) or (o, RDF.type, DEVKG.Entity) not in graph \
+                or (s, RDF.type, DEVKG.Entity) not in graph:
+            continue
+        s_label, o_label = graph.value(s, RDFS.label), graph.value(o, RDFS.label)
+        if s_label is not None and o_label is not None:
+            facts.append(f"{s_label} {p.removeprefix(str(DEVKG))} {o_label}")
+        if len(facts) >= MAX_FACTS:
+            break
+    return facts
 
 
-def _ask(new_label: str, existing_label: str) -> dict[str, float]:
+def stored_facts(entity: URIRef) -> list[str]:
+    """Up to MAX_FACTS 'subject predicate object' relations of the entity in Fuseki."""
+    query = (
+        f"SELECT DISTINCT ?sl ?p ?ol WHERE {{ "
+        f"{{ VALUES ?s {{ {entity.n3()} }} ?s ?p ?o }} UNION {{ VALUES ?o {{ {entity.n3()} }} ?s ?p ?o }} "
+        f'FILTER(STRSTARTS(STR(?p), "{DEVKG}")) '
+        f"?s a <{DEVKG.Entity}> ; <{RDFS.label}> ?sl . ?o a <{DEVKG.Entity}> ; <{RDFS.label}> ?ol . "
+        f'FILTER(LANG(?sl) = "" && LANG(?ol) = "") }} LIMIT {MAX_FACTS}'
+    )
+    resp = requests.post(
+        f"{FUSEKI_URL}/{FUSEKI_DATASET}/sparql",
+        data={"query": query},
+        headers={"Accept": "application/sparql-results+json"},
+        timeout=30,
+        auth=FUSEKI_AUTH,
+    )
+    resp.raise_for_status()
+    return [f"{b['sl']['value']} {b['p']['value'].removeprefix(str(DEVKG))} {b['ol']['value']}"
+            for b in resp.json()["results"]["bindings"]]
+
+
+def _ask(new: dict, existing: dict) -> float:
     resp = requests.post(
         f"{OLLAMA_URL}/v1/systemone",
         json={
             "model": JUDGE_MODEL,
-            "state": {"policy": POLICY, "new_label": new_label, "existing_label": existing_label},
+            "state": {"policy": POLICY, "new": new, "existing": existing},
             "questions": QUESTIONS,
             "keep_alive": "30m",
         },
         timeout=120,
     )
     resp.raise_for_status()
-    return {name: answer["noul"] for name, answer in resp.json()["answers"].items()}
+    return resp.json()["answers"]["same"]["noul"]
 
 
-def judge(new_label: str, existing_label: str) -> str:
-    """Return same, narrower, broader or different for new_label relative to existing_label."""
-    new_tokens, existing_tokens = _tokens(new_label), _tokens(existing_label)
-    if new_tokens == existing_tokens:
-        return "same"
-    p = _ask(new_label, existing_label)
-    adds_words = new_tokens > existing_tokens or existing_tokens > new_tokens
-    if p["synonym"] >= SYNONYM_THRESHOLD and not adds_words:
-        return "same"
-    # A thing is never a kind of an activity. In an English compound the last word is the head:
-    # "provenance query" is a query, so it cannot be a kind of "provenance".
-    new_list, existing_list = _token_list(new_label), _token_list(existing_label)
-    heads_differ = bool(new_tokens & existing_tokens) and new_list[-1:] != existing_list[-1:]
-    same_nature = _is_activity(new_label) == _is_activity(existing_label) and not heads_differ
-    if same_nature and p["new_kind"] >= KIND_THRESHOLD and p["new_kind"] - p["existing_kind"] >= KIND_GAP:
-        return "narrower"
-    if same_nature and p["existing_kind"] >= KIND_THRESHOLD and p["existing_kind"] - p["new_kind"] >= KIND_GAP:
-        return "broader"
-    return "different"
+def judge(new_label: str, new_facts: list[str], existing_label: str, existing_facts: list[str]) -> bool:
+    """True if the new entity is the same concept as the existing one."""
+    if _tokens(new_label) == _tokens(existing_label):
+        return True
+    p = _ask({"label": new_label, "facts": new_facts}, {"label": existing_label, "facts": existing_facts})
+    return p >= SAME_THRESHOLD
 
 
 def _merge(graph: Graph, new: URIRef, existing: URIRef) -> None:
@@ -166,8 +162,8 @@ class Resolver:
         self.known = set(self.uris)
 
     def resolve(self, graph: Graph, max_judge_calls: int = DEFAULT_MAX_JUDGE_CALLS) -> dict:
-        """Merge or relate the graph's new entities; return stats and the entities to index after upload."""
-        stats = {"new": 0, "same": 0, "narrower": 0, "broader": 0, "judge_calls": 0, "pending": []}
+        """Merge the graph's new entities into existing ones; return stats and the entities to index after upload."""
+        stats = {"new": 0, "same": 0, "judge_calls": 0, "pending": []}
         new = [(e, str(graph.value(e, RDFS.label))) for e in graph.subjects(RDF.type, DEVKG.Entity)
                if str(e) not in self.known and graph.value(e, RDFS.label) is not None]
         if not new:
@@ -183,18 +179,11 @@ class Resolver:
                 if candidate == entity:
                     continue
                 stats["judge_calls"] += 1
-                relation = judge(label, self.labels[i])
-                if relation == "same":
+                if judge(label, graph_facts(graph, entity), self.labels[i], stored_facts(candidate)):
                     _merge(graph, entity, candidate)
                     stats["same"] += 1
                     merged = True
                     break
-                if relation == "narrower":
-                    graph.add((entity, SKOS.broader, candidate))
-                    stats["narrower"] += 1
-                elif relation == "broader":
-                    graph.add((candidate, SKOS.broader, entity))
-                    stats["broader"] += 1
             if not merged:
                 stats["pending"].append((str(entity), label, vector))
         return stats
