@@ -8,7 +8,9 @@ methods.
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -29,6 +31,7 @@ _TRACE_METADATA = {
     "source_platform", "session_id", "message_id", "source_file", "project",
     "attempt", "input_chars", "benchmark_candidate", "ls_provider", "ls_model_name",
 }
+_TRACE_PAYLOADS = {"langfuse.observation.input", "langfuse.observation.output"}
 _TRACE_ATTRIBUTES = {
     "session.id", "langfuse.trace.name", "langfuse.trace.tags",
     "langfuse.observation.type", "langfuse.observation.level",
@@ -40,16 +43,89 @@ _TRACE_ATTRIBUTES = {
     for scope in ("trace", "observation")
     for key in _TRACE_METADATA
 }
+_SECRET_NAME = re.compile(
+    r"(?:^|[_-])(?:api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|"
+    r"password|passwd|passphrase|pwd|token|secret|credential[s]?|authorization|"
+    r"cookie[s]?|connection[_-]?string|database[_-]?url)(?:$|[_-])", re.IGNORECASE,
+)
+_SECRET_TEXT = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)"
+    r"|(?im:^[ \t]*(?:proxy-authorization|authorization|set-cookie|cookie)\s*:[^\r\n]*)"
+    r"|(?i:\b(?:bearer|basic)\s+[A-Za-z0-9+/_.=~-]+)"
+    r"|(?i:\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?)://[^\s\"'<>`]+)"
+    r"|(?<=://)[^\s/\"'<>]+@"
+    r"|\b(?:sk-[A-Za-z0-9_-]{16,}|(?:gh[pousr]_|github_pat_|xox[baprs]-)[A-Za-z0-9_-]{12,}"
+    r"|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b",
+)
+_SECRET_ASSIGNMENT = re.compile(
+    r"\b(?P<key>[\w-]*(?:key|pass|pwd|token|secret|credential|auth|cookie|connection|database)[\w-]*)"
+    r"[\"']?[ \t]*[:=][ \t]*"
+    r"(?P<value>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;\"'&<>`]+)",
+    re.IGNORECASE,
+)
+_REDACTED = "[REDACTED]"
+
+
+def _is_secret_name(name: str) -> bool:
+    # Match camelCase JSON keys alongside environment variables and HTTP headers.
+    return bool(_SECRET_NAME.search(re.sub(r"(?<=[a-z])(?=[A-Z])", "_", name)))
+
+
+def _redact_trace_payload(value: object, known_secrets: re.Pattern[str] | None) -> object:
+    if isinstance(value, dict):
+        return {
+            _redact_trace_payload(key, known_secrets): (
+                _REDACTED if _is_secret_name(key) else _redact_trace_payload(item, known_secrets)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_trace_payload(item, known_secrets) for item in value]
+    if not isinstance(value, str):
+        return value
+
+    if value.lstrip().startswith(("{", "[")):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            pass
+        else:
+            clean = _redact_trace_payload(parsed, known_secrets)
+            return value if clean == parsed else json.dumps(clean, ensure_ascii=False)
+
+    if known_secrets is not None:
+        value = known_secrets.sub(_REDACTED, value)
+    value = _SECRET_TEXT.sub(_REDACTED, value)
+    return _SECRET_ASSIGNMENT.sub(
+        lambda match: (
+            match[0][:match.start("value") - match.start()] + _REDACTED
+            if _is_secret_name(match["key"]) else match[0]
+        ),
+        value,
+    )
 
 
 def _mask_trace_spans(*, params: MaskOtelSpansParams) -> MaskOtelSpansResult:
     from langfuse.types import MaskOtelSpansResult, OtelSpanPatch
 
+    values = {value for name, value in os.environ.items() if value and _is_secret_name(name)}
+    # Short values use word boundaries so they cannot replace letters inside ordinary words.
+    fragments = [
+        re.escape(value) if len(value) >= 4 else rf"(?<!\w){re.escape(value)}(?!\w)"
+        for value in sorted(values, key=len, reverse=True)
+    ]
+    known_secrets = re.compile("|".join(fragments)) if fragments else None
     patches = {}
     for span_id, span in params.spans.items():
         replacements = {}
         if span.name == "devkg.wikidata_linking":
             replacements["langfuse.observation.type"] = "agent"
+        for key in _TRACE_PAYLOADS:
+            payload = span.attributes.get(key)
+            if isinstance(payload, str):
+                cleaned = _redact_trace_payload(payload, known_secrets)
+                if isinstance(cleaned, str):
+                    replacements[key] = cleaned
         patches[span_id] = OtelSpanPatch(
             delete_attributes=list(span.attributes.keys() - _TRACE_ATTRIBUTES),
             set_attributes=replacements,
