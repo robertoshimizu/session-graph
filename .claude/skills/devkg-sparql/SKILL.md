@@ -1,38 +1,417 @@
 ---
 name: devkg-sparql
-description: Query the Dev Knowledge Graph via SPARQL instead of grepping raw session files. Use this when asked about technologies, relationships between tools, session history, where a topic was discussed, or cross-platform knowledge. Prefer provenance-first SPARQL (message + session) over label-only CONTAINS or grep.
+description: >-
+  Query the Dev Knowledge Graph via SPARQL instead of grepping raw session files.
+  Use for technologies, relationships, session history, and cross-platform knowledge.
+  Follow the Query Ladder: broad vocabulary probe → typed-edge narrowing →
+  provenance attach → concrete-URI expansion → tiny JSONL slice only when needed.
+  The KG stores ideas in its own vocabulary — never assume the user's wording
+  appears in the graph.
 user-invocable: true
 allowed-tools:
   - Bash(curl:*)
   - Bash(jq:*)
+  - Bash(python3:*)
+  - Bash(stat:*)
 ---
 
 # DevKG SPARQL Query Skill
 
 ## CRITICAL CONTEXT-SAFETY RULE
 
-**NEVER READ LARGE SPARQL RESULTS, SESSION FILES, JSONL, LOGS, OR GENERATED ARTIFACTS ALL AT ONCE.** Always add `LIMIT`, select only needed variables, inspect counts first, and summarize. Never dump huge result sets, ID lists, raw JSON, or transcript content into chat.
+**NEVER READ LARGE SPARQL RESULTS, SESSION FILES, JSONL, LOGS, OR GENERATED
+ARTIFACTS ALL AT ONCE.** Always add `LIMIT`, select only needed variables,
+inspect counts first, and summarize. Never dump huge result sets, ID lists, raw
+JSON, or transcript content into chat.
 
-Query the developer knowledge graph at `http://localhost:3030/devkg/sparql` via SPARQL. This graph contains extracted knowledge triples, entities, Wikidata links, and session metadata from **Claude Code, pi, Codex, Cursor, ChatGPT, DeepSeek, Grok, and Warp** sessions.
+Endpoint: `http://localhost:3030/devkg/sparql` (auth `admin:admin`). The graph
+contains extracted knowledge triples, entities, Wikidata links, and session
+metadata from **Claude Code, pi, Codex, Cursor, ChatGPT, DeepSeek, Grok, and
+Warp** sessions (~4.3M triples).
 
-**Content limit:** `sioc:content` on messages is capped at ~2000 characters at ingest. SPARQL is enough to **locate sessions and reason lightly** from triples + snippets. For full quotes or deep thread reconstruction, normalize `hasSourceFile` and read the JSONL only when needed.
+**Content limit:** `sioc:content` on messages is capped at ~2000 characters at
+ingest. SPARQL is enough to **locate and lightly reason**. For full quotes,
+normalize `hasSourceFile` and read a tiny JSONL slice — only when needed.
 
-## Retrieval Strategy (read this first)
+---
 
-| User intent | Do this first | Do NOT start with |
-|-------------|---------------|-------------------|
-| "Where / which sessions discussed X?" | **Template 5** (topic + intent + provenance) | Label-only Template 6, or grep |
-| "What do we know about technology X?" | Template 1 (entity + provenance) | Grep |
-| "How does X relate to Y?" | Template 2 | Grep |
-| "Find the exact message wording" | Template 5 or 9 → then JSONL only if snippet truncated | Grepping all projects |
+## The Graph in One Example (read this before writing any query)
 
-**Default for session-discovery questions:** multi-signal filter (topic **and** intent terms) on **both** triple labels and `sioc:content`, always joining `extractedFrom` / `extractedInSession`, ordered by `DESC(?created)`, with `LIMIT`.
+The schema is best understood through one extraction. Suppose an assistant
+message says *"The vector store uses an HNSW index for search…"*. Extraction
+produces three layers, all queryable (IDs and dates are illustrative):
 
-When Fuseki returns provenance hits, **do not** fall back to grep. Grep only if Fuseki is down or returns 0 rows after a provenance query.
+```text
+── Layer 1: the reified assertion ─────────────────────────────
+data:triple/<hash>
+  a devkg:KnowledgeTriple ;
+  devkg:tripleSubject         data:entity/vector-store ;
+  devkg:triplePredicateLabel  "uses" ;
+  devkg:tripleObject          data:entity/hnsw ;
+  devkg:extractedFrom         data:message/<msg-id> ;     # ← provenance hook
+  devkg:extractedInSession    data:session/<session-id> .
+
+── Layer 2: the source message ────────────────────────────────
+data:message/<msg-id>
+  a devkg:AssistantMessage ;
+  dcterms:created      "YYYY-MM-DDThh:mm:ss"^^xsd:dateTime ;
+  sioc:content         "The vector store uses an HNSW index…" ;
+  devkg:hasParentMessage  data:message/<prompt-id> ;      # ← the user prompt
+  devkg:mentionsTopic  data:entity/vector-store , data:entity/hnsw .
+
+── Layer 3: the session ───────────────────────────────────────
+data:session/<session-id>
+  a devkg:Session ;
+  devkg:hasSourcePlatform  "claude-code" ;
+  devkg:hasSourceFile      "/claude-sessions/…/<session-id>.jsonl" ;  # ← disk path
+  prov:wasAssociatedWith   data:developer/developer ,
+                           data:model/<model-id> .        # ← model provenance
+```
+
+Entities also carry direct edges (`data:entity/vector-store devkg:uses
+data:entity/hnsw`) for fast traversal, and some carry `owl:sameAs` Wikidata
+links.
+
+**Two facts that shape every query:**
+
+1. **Entity labels are lowercase.** `rdfs:label "postgresql"`, not
+   `"PostgreSQL"`. Always lowercase your exact-match terms.
+2. **The KG stores ideas in its own vocabulary, not the user's phrasing.** A
+   question like "using a state machine to control an agent loop" is stored as
+   separate short entities (`state machine`, `agent loop`, …) joined by typed
+   edges (`agent loop --uses--> state machine`). A query filtering on the
+   user's whole sentence returns 0 rows. **Probe the vocabulary first.**
+
+---
+
+## The Query Ladder (non-negotiable workflow)
+
+Never front-load one clever query with many `AND`s and exact wordings. It is
+slow AND it usually returns 0 rows. Climb instead:
+
+```text
+Step 0  VOCABULARY PROBE   where are the concepts? what tokens does the graph use?
+Step 1  TYPED-EDGE NARROW  which typed relationships connect those tokens?
+Step 2  PROVENANCE ATTACH  which message + session (+ file) asserted them?
+        → snippets answer the question?  YES: answer.  NO: Step 3.
+Step 3  DRILL DOWN         exact message id → its line in the JSONL → full turn
+                           with the user prompt before it and the reply after it
+```
+
+Each step is one bounded query. Stop as soon as you can answer. Snippets are
+capped at ~2000 characters, so whenever the answer needs the whole context
+(the reasoning, the exact wording, what was asked), drill down.
+
+### Step 0 — Vocabulary probe
+
+Decompose the user's question into 3–6 **concept tokens** (include synonyms and
+abbreviations: `fsm`/`state machine`, `k8s`/`kubernetes`). OR them — never AND.
+Rank by graph degree so you learn which surface forms are real:
+
+```sparql
+PREFIX devkg: <http://devkg.local/ontology#>
+PREFIX rdfs:  <http://www.w3.org/2000/01/rdf-schema#>
+SELECT ?label (COUNT(?kt) AS ?deg) WHERE {
+  ?e a devkg:Entity ; rdfs:label ?label .
+  FILTER(LANG(?label) = "")
+  BIND(LCASE(STR(?label)) AS ?l)
+  FILTER( CONTAINS(?l,"state machine") || CONTAINS(?l,"fsm")
+       || CONTAINS(?l,"harness")       || CONTAINS(?l,"agent loop") )
+  { ?kt devkg:tripleSubject ?e } UNION { ?kt devkg:tripleObject ?e }
+}
+GROUP BY ?label ORDER BY DESC(?deg) LIMIT 30
+```
+
+This is the ONLY step where `CONTAINS` over labels is appropriate — it scans
+~93k entity labels once (sub-second) and tells you the graph's real tokens
+(e.g. `state machine` 273, `agent harness` 30, `fsm` 12).
+
+### Step 1 — Typed-edge narrowing
+
+Test the user's *idea* as a graph edge: pair concept-group A with concept-group
+B through KnowledgeTriples. Still no message content, no provenance joins:
+
+```sparql
+PREFIX devkg: <http://devkg.local/ontology#>
+PREFIX rdfs:  <http://www.w3.org/2000/01/rdf-schema#>
+SELECT ?subj ?pred ?obj (COUNT(*) AS ?n) WHERE {
+  ?kt a devkg:KnowledgeTriple ;
+      devkg:tripleSubject ?s ; devkg:triplePredicateLabel ?pred ;
+      devkg:tripleObject ?o .
+  ?s rdfs:label ?subj . ?o rdfs:label ?obj .
+  FILTER(LANG(?subj)="" && LANG(?obj)="")
+  BIND(LCASE(STR(?subj)) AS ?ls) BIND(LCASE(STR(?obj)) AS ?lo)
+  BIND(CONTAINS(?ls,"state machine")||CONTAINS(?ls,"fsm") AS ?sA)
+  BIND(CONTAINS(?lo,"state machine")||CONTAINS(?lo,"fsm") AS ?oA)
+  BIND(CONTAINS(?ls,"harness")||CONTAINS(?ls,"agent") AS ?sB)
+  BIND(CONTAINS(?lo,"harness")||CONTAINS(?lo,"agent") AS ?oB)
+  FILTER( (?sA && ?oB) || (?oA && ?sB) )
+}
+GROUP BY ?subj ?pred ?obj ORDER BY DESC(?n) LIMIT 25
+```
+
+Real output for the example above:
+`harness core --provides--> workflow state machine` and
+`state machines --enables--> ai agent systems`. **The predicate is the
+payload** — `provides`/`enables` is what grep can never return.
+
+If Step 0 identified a single unambiguous label (e.g. `qdrant`), skip the
+CONTAINS entirely and use the exact form — this is a direct index hit:
+
+```sparql
+?s rdfs:label "qdrant" .
+{ ?kt devkg:tripleSubject ?s } UNION { ?kt devkg:tripleObject ?s }
+```
+
+**Decision rule at this step — do NOT hand-write N-hop SPARQL:**
+
+| Step 1 result | Do this |
+|---|---|
+| **Rich** — direct typed edge(s) between the concepts (e.g. `qdrant uses ngrok`) | Stay on the ladder → Step 2. Cheap, sub-second. |
+| **Empty** — concepts are real but not linked in 1st degree (e.g. `qdrant` ↔ `graphrag`) | **Escalate to graph algorithms** (see "Graph Algorithms beyond SPARQL"). Do NOT write 2-hop/3-hop SPARQL by hand — it is slow and error-prone. |
+
+Writing a manual 2-hop join in SPARQL enumerates the ~179k reified nodes on
+each side and cross-joins them — it hangs (see Performance anti-example #2).
+The in-memory skeleton answers the same multi-hop question in milliseconds and
+carries every node's URI back to provenance.
+
+### Step 2 — Provenance attach
+
+Take the winning edge(s) from Step 1 and join provenance — now with exact
+labels, so the join is cheap:
+
+```sparql
+PREFIX devkg:   <http://devkg.local/ontology#>
+PREFIX rdfs:    <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+SELECT ?msg ?msgCreated ?platform ?pred ?sourceFile
+       (SUBSTR(REPLACE(STR(?content),"\n"," "),1,220) AS ?snippet) WHERE {
+  ?s rdfs:label "harness core" .
+  ?o rdfs:label "workflow state machine" .
+  ?kt devkg:tripleSubject ?s ; devkg:triplePredicateLabel ?pred ;
+      devkg:tripleObject ?o ;
+      devkg:extractedFrom ?msg ; devkg:extractedInSession ?sess .
+  OPTIONAL { ?msg dcterms:created ?msgCreated }
+  OPTIONAL { ?msg sioc:content ?content }
+  OPTIONAL { ?sess devkg:hasSourceFile ?sourceFile }
+  OPTIONAL { ?sess devkg:hasSourcePlatform ?platform }
+}
+ORDER BY DESC(?msgCreated) LIMIT 15
+```
+
+Result: message URI + timestamp + platform + source file + content snippet.
+**Group and present by message, not by session** — the message is the
+evidence unit. If the snippets answer the question, stop here. Otherwise go
+to Step 3 with `?msg` and `?sourceFile`.
+
+### Optional — concrete-URI star expansion
+
+Only when you need graph facts about one node (its `mentionsTopic` set, parent
+message, model) and not its text. Expand ONLY concrete URIs:
+
+```sparql
+SELECT ?node ?p ?v WHERE {
+  VALUES ?node { <http://devkg.local/data/triple/9765a9909a60>
+                 <http://devkg.local/data/message/ebb48a7e-…>
+                 <http://devkg.local/data/session/74ccfa14-…> }
+  ?node ?p ?v .
+}
+```
+
+Unbound `?p` on a **concrete** subject is one indexed node walk (~0.1s). The
+same pattern on an unresolved variable is a graph-wide scan (see Performance
+Rules). This gives you: full message content (≤2000 chars), parent message
+(the user prompt), `mentionsTopic` set, platform, model, and disk path.
+
+### Step 3 — Drill down to the full context (when snippets are not enough)
+
+Provenance already tells you exactly where the text is. Two facts make this
+an exact lookup, not a search:
+
+1. **File:** `?sourceFile` → normalize it to a disk path (next section).
+2. **Record:** the last segment of `?msg` IS the JSONL record id:
+
+| Platform | `?msg` = `data:message/<id>`, where `<id>` is |
+|---|---|
+| claude-code | the record's `uuid` |
+| pi | the record's `id` |
+| codex | the `response_item` payload's `id` |
+| cursor | the record's `id`, or `<session>-L<n>` = line `n` (records often have no id) |
+
+Find that one record, print it in full with the user prompt before it and the
+next turn after it. Skip tool calls/results, thinking and system wrappers.
+Measured: 0.08s on a 14MB, 5,696-line Claude session (hit near the end);
+0.02s on a Codex session.
+
+```bash
+python3 ~/.claude/skills/devkg-sparql/scripts/drill.py "$SOURCE_FILE" "$MSG_URI" ["fallback phrase"]
+```
+
+`$SOURCE_FILE` is `?sourceFile` as returned (the script resolves the prefixes
+below) and `$MSG_URI` is `?msg`. If the id is not found (file rewritten), the
+optional third argument, a distinctive phrase from the snippet, is used
+instead. If the file is gone, the script prints `PRUNED` (see next section).
+Never read whole transcripts, and never grep to "verify" what SPARQL already
+returned.
+
+---
+
+## Performance Rules (Fuseki/TDB2 specifics)
+
+Fuseki mostly does **not** reorder triple patterns (ESWC 2023 evaluation) and
+evaluates FILTERs late, on large intermediate sets. You are the optimizer.
+
+| Slow (avoid) | Fast (do) |
+|---|---|
+| `FILTER(LCASE(STR(?l))="qdrant")` — scans every label | `?s rdfs:label "qdrant"` — direct index lookup |
+| Unbound `?p` on unresolved variables | Resolve URIs first, then `<concrete> ?p ?v` |
+| One mega-join with FILTERs + OPTIONALs + UNIONs | Two bounded steps: resolve → expand |
+| `AND`-ing many CONTAINS in the first query | OR-probe vocabulary, then exact labels |
+| `?s ?p ?o . ?a ?b ?c` cross patterns | Always share a variable between patterns |
+| Unlimited SELECT | `LIMIT` on every query, always |
+
+**Worked anti-example** (this query hung and had to be killed):
+
+```sparql
+# BAD: ?msg and ?sess are only bound through a join that itself
+# depends on LCASE FILTERs; ?p is unbound on top of that.
+?kt devkg:triplePredicateLabel "uses" ; devkg:tripleSubject ?s ;
+    devkg:extractedFrom ?msg ; devkg:extractedInSession ?sess .
+?s rdfs:label ?sl . FILTER(LCASE(STR(?sl))="qdrant")
+{ ?msg ?p ?v } UNION { ?sess ?p ?v }
+```
+
+The fix was the ladder: exact-label resolve (0.115s) then `VALUES`-bound
+expansion (0.080s). Same answer, ~0.2s total.
+
+**Worked anti-example #2** (manual 2-hop path search — also had to be killed):
+
+```sparql
+# BAD: enumerates every KnowledgeTriple on BOTH sides, then cross-joins.
+# ?kt1/?kt2 are bound by `a devkg:KnowledgeTriple` BEFORE the endpoints,
+# so Fuseki walks ~179k reified nodes twice. Never hand-write N-hop like this.
+?kt1 a devkg:KnowledgeTriple ; devkg:triplePredicateLabel ?p1 .
+?kt2 a devkg:KnowledgeTriple ; devkg:triplePredicateLabel ?p2 .
+{ ?kt1 devkg:tripleSubject ?q ; devkg:tripleObject ?x } UNION { ... }
+{ ?kt2 devkg:tripleSubject ?x ; devkg:tripleObject ?r } UNION { ... }
+```
+
+The right move for a multi-hop connection question is NOT more SPARQL — it is
+to export the entity skeleton once and run a graph algorithm (see next
+section). SPARQL is for extraction + provenance; topology belongs in a graph
+library.
+
+Order patterns **most-selective-first**: exact labels and known URIs before
+type patterns; type patterns before OPTIONALs; FILTERs only where a plain
+triple pattern cannot express the constraint.
+
+---
+
+## Graph Algorithms beyond SPARQL
+
+Fuseki/SPARQL cannot do shortest-path (it returns *reachability* via property
+paths, not the path itself), PageRank, community detection, betweenness, or
+topological sort. Jena has none of these built in. But the entity-relationship
+**skeleton** is small (~110k nodes, ~250k edges) and exports in ~3s — load it
+into networkx and the whole toolbox is available in-memory, with every node
+keyed by its label so results resolve straight back to SPARQL provenance.
+
+**When to escalate here:** only when the Query Ladder's Step 1 returns **no
+direct edge** between concepts that both exist in the graph (Step 0 found
+them). If Step 1 has a direct edge, stay on the ladder — it is far cheaper.
+
+### Division of labor
+
+```text
+SPARQL / Fuseki   →  extraction, exact-label lookup, provenance, JSONL drilling
+in-memory graph   →  topology: shortest path, centrality, communities
+                     (then hand node labels BACK to SPARQL for provenance)
+```
+
+### Step A — export the skeleton (once; cache it)
+
+```bash
+curl -s -X POST 'http://localhost:3030/devkg/sparql' \
+  -u admin:admin -H 'Accept: text/tab-separated-values' \
+  -H 'Content-Type: application/x-www-form-urlencoded' \
+  --data-urlencode 'query=PREFIX devkg: <http://devkg.local/ontology#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+SELECT ?sl ?p ?ol WHERE {
+  ?kt a devkg:KnowledgeTriple ;
+      devkg:tripleSubject ?s ; devkg:triplePredicateLabel ?p ; devkg:tripleObject ?o .
+  ?s rdfs:label ?sl . ?o rdfs:label ?ol .
+  FILTER(LANG(?sl)="" && LANG(?ol)="")
+}' > /tmp/devkg_edges.tsv          # ~3s, ~11MB, ~255k rows incl. header
+```
+
+### Step B — run the algorithm (networkx)
+
+Prerequisite: a Python with `networkx` (community detection uses the built-in
+`nx.algorithms.community`, no extra package). If `python3 -c "import networkx"`
+fails, activate a venv that has it before running (do not pip-install into
+system Python).
+
+```python
+import csv, networkx as nx
+DG = nx.MultiDiGraph()
+with open("/tmp/devkg_edges.tsv") as f:
+    r = csv.reader(f, delimiter="\t"); next(r, None)
+    for row in r:
+        if len(row) == 3:
+            s, p, o = (c.strip().strip('"') for c in row)
+            if s and o and s != o:
+                DG.add_edge(s, o, pred=p)
+UG = DG.to_undirected()
+
+# shortest path (undirected reachability), with predicate labels per hop
+path = nx.shortest_path(UG, "qdrant", "graphrag")
+for a, b in zip(path, path[1:]):
+    if DG.has_edge(a, b):   print(a, "-"+list(DG[a][b].values())[0]["pred"]+"->", b)
+    elif DG.has_edge(b, a): print(a, "<-"+list(DG[b][a].values())[0]["pred"]+"-", b)
+
+# other tools on the SAME graph object:
+#   nx.pagerank(nx.DiGraph(DG))                         → true hubs (≠ raw degree)
+#   nx.algorithms.community.greedy_modularity_communities(UG)  → topic clusters
+#   nx.betweenness_centrality(nx.ego_graph(UG, "qdrant", 2), k=200)  → bridges
+```
+
+### Step C — resolve results back to provenance
+
+Every path node / community member is an entity **label** — feed it straight
+back into the ladder's Step 2 to get the message, session, platform, and
+timestamp that asserted each hop. Topology finds the link; SPARQL proves it.
+
+### Measured performance (plan around it)
+
+| Operation | Cost | Notes |
+|---|---|---|
+| Export skeleton (Step A) | **~3.2s** | cache it; refresh only when the graph grows |
+| Load into networkx (Step B) | **~5s** | 110k nodes / 250k edges |
+| `shortest_path`, `pagerank`, `greedy_modularity_communities` | **sub-second** | run freely |
+| `betweenness_centrality` full graph | **minutes** | AVOID; use `ego_graph` + small `k` (`k=200` on an 11.8k ego ≈ 80s) |
+
+Default to shortest-path / PageRank / community. Run betweenness only on a
+bounded ego-graph with a small `k`, and only when explicitly asked. Never run
+an all-pairs or full-graph centrality on the whole skeleton.
+
+### How to read algorithm results
+
+- **Shortest path through a generic hub is a thin link.** A path like
+  `A -enables-> rag <-isTypeOf- B` connects A and B only through a broad
+  concept (`rag`). It does not mean A uses B; say "connected via `rag`".
+- **PageRank ≠ degree.** Raw degree is dominated by mega-hubs (project names,
+  generic terms like `agent` or `llm`). PageRank surfaces nodes that are
+  structurally central, which degree misses.
+- **Different communities = different contexts.** If A clusters with
+  infrastructure entities and B with pipeline entities, they were discussed in
+  different contexts, even when a path joins them.
+
+Report topology honestly: "connected but in different communities" is a real,
+useful finding — do not overstate a thin multi-hop link as a direct usage.
+
+---
 
 ## Execution Pattern
-
-Always use this pattern (POST, URL-encoded query, JSON output). Include Fuseki auth when required:
 
 ```bash
 curl -s -X POST 'http://localhost:3030/devkg/sparql' \
@@ -43,33 +422,83 @@ curl -s -X POST 'http://localhost:3030/devkg/sparql' \
   | jq -r '.results.bindings[] | [.var1.value, .var2.value] | @tsv'
 ```
 
-Adjust the `jq` expression to match your SELECT variables. Use `@tsv` for compact tabular output. Always `LIMIT` results.
+Escape inner double quotes (`\"`) inside the `--data-urlencode` value. Adjust
+`jq` to your SELECT variables. Use `@tsv`. Always `LIMIT`.
 
-For multi-line queries, use double quotes around the `--data-urlencode` value and escape inner quotes:
+## Prefixes (copy into every query)
 
-```bash
-curl -s -X POST 'http://localhost:3030/devkg/sparql' \
-  -u admin:admin \
-  -H 'Accept: application/sparql-results+json' \
-  -H 'Content-Type: application/x-www-form-urlencoded' \
-  --data-urlencode "query=PREFIX devkg: <http://devkg.local/ontology#>
-PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
-SELECT DISTINCT ?label WHERE {
-  ?e a devkg:Entity ; rdfs:label ?label .
-  FILTER(LANG(?label) = \"\")
-} LIMIT 10" \
-  | jq -r '.results.bindings[] | .label.value'
+```sparql
+PREFIX rdf:     <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs:    <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX owl:     <http://www.w3.org/2002/07/owl#>
+PREFIX prov:    <http://www.w3.org/ns/prov#>
+PREFIX sioc:    <http://rdfs.org/sioc/ns#>
+PREFIX skos:    <http://www.w3.org/2004/02/skos/core#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX devkg:   <http://devkg.local/ontology#>
+PREFIX data:    <http://devkg.local/data/>
+PREFIX wd:      <http://www.wikidata.org/entity/>
 ```
 
-## Fallback Rule
+---
 
-If Fuseki is unreachable (curl fails or times out) **or** a provenance query (Template 5/8) returns 0 results, then fall back to grep-based session search:
-```bash
-grep -rli "keyword" ~/.claude/projects ~/.pi/agent/sessions ~/.cursor/projects 2>/dev/null | head -20
-```
-Then read matching JSONL files with bounded Python extraction. Only use this as a last resort.
+## Schema Reference
 
-## Resolving `hasSourceFile` to Disk (and Pruned Sources)
+### Classes
+
+| Class | Parent | Description |
+|-------|--------|-------------|
+| `devkg:Session` | `prov:Activity`, `sioc:Forum` | A working session (conversation) |
+| `devkg:Message` | `sioc:Post`, `prov:Entity` | A message in a session |
+| `devkg:UserMessage` / `devkg:AssistantMessage` | `devkg:Message` | Human / AI message |
+| `devkg:Entity` | `prov:Entity` | Extracted technical concept (label is lowercase) |
+| `devkg:KnowledgeTriple` | — | Reified assertion with provenance |
+| `devkg:Project` | `prov:Entity` | A development project |
+| `devkg:Developer` / `devkg:AIModel` | `prov:Agent` | Who/what produced content |
+| `devkg:Topic` | `skos:Concept` | Knowledge topic |
+| `devkg:ToolCall` / `devkg:ToolResult` | legacy | May be absent in new ingests — do not rely on them |
+| `devkg:CodeArtifact` | `prov:Entity`, `schema:SoftwareSourceCode` | Code file/snippet |
+
+### Structural predicates
+
+| Predicate | Domain → Range | Notes |
+|-----------|---------------|-------|
+| `devkg:tripleSubject` / `devkg:tripleObject` | KnowledgeTriple → Entity | Reified endpoints |
+| `devkg:triplePredicateLabel` | KnowledgeTriple → string | One of the 24 predicates |
+| `devkg:extractedFrom` | KnowledgeTriple → Message | **The provenance hook** |
+| `devkg:extractedInSession` | KnowledgeTriple → Session | Session provenance |
+| `devkg:usedInSession` | Message → Session | Membership |
+| `devkg:hasParentMessage` | Message → Message | Thread structure (→ user prompt) |
+| `devkg:mentionsTopic` | Message → Entity | Cheap topic index — good for probes |
+| `devkg:belongsToProject` | Session → Project | Project membership |
+| `prov:wasAssociatedWith` | Session → Developer/AIModel | Includes model provenance |
+
+### Key datatype properties
+
+| Property | On | Value |
+|----------|----|-------|
+| `rdfs:label` | Entity/Session/Project | Lowercase display name; lang-tagged duplicates exist → `FILTER(LANG(?l)="")` when projecting, or use exact untagged literals |
+| `sioc:content` | Message | Text, truncated ~2000 chars at ingest |
+| `dcterms:created` | Session/Message | ISO datetime |
+| `devkg:hasSourcePlatform` | Session | `claude-code`, `pi-coding-agent`, `codex`, `cursor`, `chatgpt`, `deepseek`, `grok`, `warp` |
+| `devkg:hasSourceFile` | Session | Logical path — normalize before Read (below) |
+| `devkg:hasWorkingDirectory` | Session | Project directory |
+| `owl:sameAs` | Entity | Wikidata URI (e.g. `wd:Q28865`) |
+
+### Knowledge predicates (24, closed vocabulary)
+
+`uses`, `dependsOn`, `enables`, `isPartOf`, `hasPart`, `implements`, `extends`,
+`alternativeTo`, `solves`, `produces`, `configures`, `composesWith`,
+`provides`, `requires`, `isTypeOf`, `builtWith`, `deployedOn`, `storesIn`,
+`queriedWith`, `integratesWith`, `broader`, `narrower`, `relatedTo`, `servesAs`
+
+Stored BOTH as direct Entity→Entity edges and as `triplePredicateLabel` strings
+on reified nodes. Query the reified form when you need provenance; the direct
+form for pure traversal.
+
+---
+
+## Resolving `hasSourceFile` to Disk (and pruned sources)
 
 `hasSourceFile` is NOT always a real absolute path. Normalize before any `Read`:
 
@@ -93,533 +522,132 @@ resolve_session_path() {
     *)                           p="$sf" ;;
   esac
   local stem="${p%.jsonl}"
-  if [ -f "$p" ];              then echo "FILE:$p";                    return; fi
-  if [ -f "$stem" ];           then echo "FILE:$stem";                 return; fi
-  if [ -d "$stem/subagents" ]; then echo "SUBAGENTS:$stem/subagents";  return; fi
-  if [ -d "$p/subagents" ];    then echo "SUBAGENTS:$p/subagents";     return; fi
+  if [ -f "$p" ];              then echo "FILE:$p";                   return; fi
+  if [ -f "$stem" ];           then echo "FILE:$stem";                return; fi
+  if [ -d "$stem/subagents" ]; then echo "SUBAGENTS:$stem/subagents"; return; fi
+  if [ -d "$p/subagents" ];    then echo "SUBAGENTS:$p/subagents";    return; fi
   echo "PRUNED:$p"
 }
 ```
 
-**If the path is `PRUNED`**, do NOT grep the filesystem. Re-query KnowledgeTriples for that session via `extractedInSession` and reconstruct from labels + any remaining `sioc:content`.
+**If `PRUNED`**, do NOT grep the filesystem. Re-query KnowledgeTriples for that
+session via `extractedInSession` and reconstruct from labels + remaining
+`sioc:content`.
 
-## Result Formatting
+---
 
-Present SPARQL results as markdown tables. Never dump raw JSON to the user.
+## Stop / Continue
 
-## Prefixes (copy into every query)
+Thoroughness is optional — do **not** dig by default after good hits.
 
-```sparql
-PREFIX rdf:     <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
-PREFIX rdfs:    <http://www.w3.org/2000/01/rdf-schema#>
-PREFIX owl:     <http://www.w3.org/2002/07/owl#>
-PREFIX prov:    <http://www.w3.org/ns/prov#>
-PREFIX sioc:    <http://rdfs.org/sioc/ns#>
-PREFIX skos:    <http://www.w3.org/2004/02/skos/core#>
-PREFIX dcterms: <http://purl.org/dc/terms/>
-PREFIX devkg:   <http://devkg.local/ontology#>
-PREFIX data:    <http://devkg.local/data/>
-PREFIX wd:      <http://www.wikidata.org/entity/>
-```
+| Signal | Action |
+|--------|--------|
+| Step 1–2 returned usable edges + snippets | **Stop.** Answer with the evidence: triple, timestamp, platform, snippet. |
+| Hits noisy or ambiguous | **Dig once** — refine tokens or add one exact-label constraint. |
+| Snippets don't answer: need the reasoning, exact wording or the prompt | **Step 3** — exact message id → one record + its neighbors. |
 
-## Ontology Cheat Sheet
+Never run expansions or Wikidata enrichment by default after good provenance
+hits. Drill down only when the snippets don't answer.
 
-### Classes
+### Few-shot behavior
 
-| Class | Parent | Description |
-|-------|--------|-------------|
-| `devkg:Session` | `prov:Activity`, `sioc:Forum` | A working session (conversation) |
-| `devkg:Message` | `sioc:Post`, `prov:Entity` | A message in a session |
-| `devkg:UserMessage` | `devkg:Message` | Human message |
-| `devkg:AssistantMessage` | `devkg:Message` | AI message |
-| `devkg:ToolCall` | `prov:Activity` | Legacy tool invocation nodes (may be absent in new ingests — do not rely on them) |
-| `devkg:ToolResult` | `prov:Entity` | Legacy tool output (may be absent in new ingests) |
-| `devkg:CodeArtifact` | `prov:Entity`, `schema:SoftwareSourceCode` | Code file/snippet |
-| `devkg:Entity` | `prov:Entity` | Extracted technical concept |
-| `devkg:KnowledgeTriple` | — | Reified triple (subject→predicate→object) with provenance |
-| `devkg:Project` | `prov:Entity` | A development project |
-| `devkg:Developer` | `prov:Agent` | Human developer |
-| `devkg:AIModel` | `prov:Agent` | AI model (Claude, GPT, etc.) |
-| `devkg:Topic` | `skos:Concept` | Knowledge topic |
+**Bad**
+> "This was discussed in session `019ec5c4`."
 
-### Structural Predicates (Session/Message graph)
+**Good**
+> `harness core --provides--> workflow state machine`, asserted on
+> `2026-06-09T15:45` in a pi session in `Langgraph/langjun26`. The graph shows
+> the harness was modeled as a workflow state machine; the adjacent message
+> confirms the FSM abstraction decision. Source: `…/2026-06-09T14-57-21…jsonl`.
 
-| Predicate | Domain → Range | Notes |
-|-----------|---------------|-------|
-| `devkg:usedInSession` | Message/ToolCall → Session | Links content to its session |
-| `devkg:hasParentMessage` | Message → Message | Thread structure |
-| `devkg:mentionsTopic` | Message → Topic | Topic tagging |
-| `devkg:invokedTool` | AssistantMessage → ToolCall | Tool usage |
-| `devkg:hasToolResult` | ToolCall → ToolResult | Tool output |
-| `devkg:producedArtifact` | Activity → CodeArtifact | Code generation |
-| `devkg:belongsToProject` | Session → Project | Project membership |
-| `devkg:extractedFrom` | KnowledgeTriple → Message | Triple provenance |
-| `devkg:extractedInSession` | KnowledgeTriple → Session | Triple provenance |
-| `devkg:tripleSubject` | KnowledgeTriple → Entity | Reified subject |
-| `devkg:tripleObject` | KnowledgeTriple → Entity | Reified object |
-| `devkg:triplePredicateLabel` | KnowledgeTriple → xsd:string | Predicate name |
+**Bad**
+> One first query with five `CONTAINS` AND-ed, exact user phrasing, plus
+> OPTIONALs and UNIONs — returns 0 rows or hangs.
 
-### Key Datatype Properties
+**Good**
+> Step 0 OR-probe finds real tokens → Step 1 exact-label edge query →
+> Step 2 provenance → answer. Three sub-second queries.
 
-| Property | On | Value |
-|----------|----|-------|
-| `sioc:content` | Message | Message text (truncated ~2000 chars at ingest) |
-| `rdfs:label` | Entity/Session/Project | Display name |
-| `dcterms:created` | Session/Message | ISO datetime |
-| `devkg:hasSourcePlatform` | Session | `claude-code`, `pi-coding-agent`, `codex`, `cursor`, `chatgpt`, `deepseek`, `grok`, `warp` |
-| `devkg:hasSourceFile` | Session | Logical path to raw source — normalize before `Read` (see "Resolving `hasSourceFile` to Disk") |
-| `devkg:hasToolName` | ToolCall | Legacy — prefer KnowledgeTriples + message content for discovery |
-| `devkg:hasWorkingDirectory` | Session | Project directory path |
-| `owl:sameAs` | Entity | Wikidata URI (e.g., `wd:Q28865`) |
+---
 
-### Knowledge Predicates (24 total)
+## Specialized Templates (use after the ladder, when the question calls for it)
 
-These connect `devkg:Entity` to `devkg:Entity` via direct edges AND are stored as `devkg:triplePredicateLabel` strings on reified `devkg:KnowledgeTriple` nodes:
-
-`uses`, `dependsOn`, `enables`, `isPartOf`, `hasPart`, `implements`, `extends`, `alternativeTo`, `solves`, `produces`, `configures`, `composesWith`, `provides`, `requires`, `isTypeOf`, `builtWith`, `deployedOn`, `storesIn`, `queriedWith`, `integratesWith`, `broader`, `narrower`, `relatedTo`, `servesAs`
-
-## Query Templates
-
-### 1. Entity Lookup — "What do we know about X?"
-
-Returns all relationships (outbound + inbound) for an entity, with source file and content snippet for provenance. Use `CONTAINS` for fuzzy matching.
+### T1. Cross-platform overlap — "what entities appear across tools?"
 
 ```sparql
-SELECT DISTINCT ?direction ?predicate ?otherLabel ?sourceFile ?platform
-       (SUBSTR(?content, 1, 150) AS ?snippet) WHERE {
-  {
-    ?triple a devkg:KnowledgeTriple ;
-            devkg:tripleSubject ?s ;
-            devkg:triplePredicateLabel ?predicate ;
-            devkg:tripleObject ?o ;
-            devkg:extractedFrom ?msg ;
-            devkg:extractedInSession ?session .
-    ?s rdfs:label ?sLabel .
-    ?o rdfs:label ?otherLabel .
-    FILTER(CONTAINS(LCASE(STR(?sLabel)), "ENTITY_LOWER"))
-    BIND("outbound" AS ?direction)
-  } UNION {
-    ?triple a devkg:KnowledgeTriple ;
-            devkg:tripleSubject ?o ;
-            devkg:triplePredicateLabel ?predicate ;
-            devkg:tripleObject ?obj ;
-            devkg:extractedFrom ?msg ;
-            devkg:extractedInSession ?session .
-    ?obj rdfs:label ?oLabel .
-    ?o rdfs:label ?otherLabel .
-    FILTER(CONTAINS(LCASE(STR(?oLabel)), "ENTITY_LOWER"))
-    BIND("inbound" AS ?direction)
-  }
-  OPTIONAL { ?session devkg:hasSourceFile ?sourceFile }
-  OPTIONAL { ?session devkg:hasSourcePlatform ?platform }
-  OPTIONAL { ?msg sioc:content ?content }
-}
-ORDER BY ?direction ?predicate
-```
-
-Replace `ENTITY_LOWER` with the lowercase entity name (e.g., `neo4j`, `opentelemetry`).
-
-The `sourceFile` column is a logical path to the original JSONL/JSON file — normalize it with `resolve_session_path` (see "Resolving `hasSourceFile` to Disk") before `Read`; if it resolves to `PRUNED`, reconstruct from the triples instead.
-
-### 2. Entity-to-Entity — "How does X relate to Y?"
-
-```sparql
-SELECT DISTINCT ?predicate ?sourceSnippet WHERE {
-  ?triple a devkg:KnowledgeTriple ;
-          devkg:tripleSubject ?s ;
-          devkg:triplePredicateLabel ?predicate ;
-          devkg:tripleObject ?o ;
-          devkg:extractedFrom ?msg .
-  ?s rdfs:label ?sLabel .
-  ?o rdfs:label ?oLabel .
-  OPTIONAL { ?msg sioc:content ?c . BIND(SUBSTR(?c, 1, 150) AS ?sourceSnippet) }
-  FILTER(
-    CONTAINS(LCASE(STR(?sLabel)), "ENTITY_X") &&
-    CONTAINS(LCASE(STR(?oLabel)), "ENTITY_Y")
-  )
-}
-```
-
-### 3. Predicate Search — "What uses/enables/solves X?"
-
-```sparql
-SELECT DISTINCT ?subjectLabel ?objectLabel WHERE {
-  ?triple a devkg:KnowledgeTriple ;
-          devkg:tripleSubject ?s ;
-          devkg:triplePredicateLabel "PREDICATE" ;
-          devkg:tripleObject ?o .
-  ?s rdfs:label ?subjectLabel .
-  ?o rdfs:label ?objectLabel .
-  FILTER(CONTAINS(LCASE(STR(?subjectLabel)), "ENTITY_LOWER")
-      || CONTAINS(LCASE(STR(?objectLabel)), "ENTITY_LOWER"))
-}
-```
-
-Replace `PREDICATE` with one of the 24 predicates (e.g., `uses`, `integratesWith`).
-
-### 4. Session Listing — "What sessions exist?"
-
-```sparql
-SELECT ?session ?platform ?created ?title WHERE {
-  ?session a devkg:Session .
-  OPTIONAL { ?session devkg:hasSourcePlatform ?platform }
-  OPTIONAL { ?session dcterms:created ?created }
-  OPTIONAL { ?session dcterms:title ?title }
-}
-ORDER BY DESC(?created)
-LIMIT 50
-```
-
-### 5. Topic + Intent → Sessions (PRIMARY for "where did we discuss X?")
-
-**Use this first** for session discovery, career/product/person questions, or "exact piece of a session."
-Do **not** start with label-only Template 6.
-
-Replace `TOPIC_LOWER` (required) and add intent terms in the second FILTER (at least one).
-Example: topic=`linkedin`, intent=`profile|career|roberto|headline|authority`.
-
-```sparql
-SELECT DISTINCT ?created ?platform ?sourceFile ?subj ?pred ?obj
-       (SUBSTR(REPLACE(STR(?content), "\n", " "), 1, 200) AS ?snippet)
-WHERE {
-  {
-    # Path A: KnowledgeTriple labels match topic + intent
-    ?kt a devkg:KnowledgeTriple ;
-        devkg:tripleSubject ?s ;
-        devkg:tripleObject ?o ;
-        devkg:triplePredicateLabel ?pred ;
-        devkg:extractedFrom ?msg ;
-        devkg:extractedInSession ?sess .
-    ?s rdfs:label ?subj .
-    ?o rdfs:label ?obj .
-    FILTER(LANG(?subj) = "" && LANG(?obj) = "")
-    BIND(LCASE(CONCAT(STR(?subj), " ", STR(?obj))) AS ?tripleText)
-    FILTER(CONTAINS(?tripleText, "TOPIC_LOWER"))
-    FILTER(
-      CONTAINS(?tripleText, "INTENT1")
-      || CONTAINS(?tripleText, "INTENT2")
-      || CONTAINS(?tripleText, "INTENT3")
-    )
-  }
-  UNION
-  {
-    # Path B: message text matches topic + intent (catches misses in entity extraction)
-    ?msg a ?msgType ;
-         sioc:content ?content ;
-         sioc:has_container ?sess .
-    FILTER(?msgType IN (devkg:AssistantMessage, devkg:UserMessage))
-    ?kt a devkg:KnowledgeTriple ;
-        devkg:extractedFrom ?msg ;
-        devkg:extractedInSession ?sess ;
-        devkg:tripleSubject ?s ;
-        devkg:tripleObject ?o ;
-        devkg:triplePredicateLabel ?pred .
-    ?s rdfs:label ?subj .
-    ?o rdfs:label ?obj .
-    FILTER(LANG(?subj) = "" && LANG(?obj) = "")
-    BIND(LCASE(STR(?content)) AS ?msgText)
-    FILTER(CONTAINS(?msgText, "TOPIC_LOWER"))
-    FILTER(
-      CONTAINS(?msgText, "INTENT1")
-      || CONTAINS(?msgText, "INTENT2")
-      || CONTAINS(?msgText, "INTENT3")
-    )
-  }
-  OPTIONAL { ?msg sioc:content ?content }
-  OPTIONAL { ?sess devkg:hasSourcePlatform ?platform }
-  OPTIONAL { ?sess devkg:hasSourceFile ?sourceFile }
-  OPTIONAL { ?sess dcterms:created ?created }
-}
-ORDER BY DESC(?created)
-LIMIT 40
-```
-
-Present as a **session table** grouped by `sourceFile` (date, platform, hit count, 1–2 sample facts/snippets). Reason from triples + snippets when possible; open JSONL only if the user needs full wording beyond the 2000-char cap.
-
-If intent is unknown, keep topic FILTER and drop the intent FILTER (broader recall).
-
-### 6. Topic Search (label-only) — fallback entity scan
-
-Simpler label scan. Prefer Template 5 when the user asks *where* or *which sessions*.
-
-```sparql
-SELECT DISTINCT ?session ?platform ?created ?sourceFile WHERE {
-  ?triple a devkg:KnowledgeTriple ;
-          devkg:extractedInSession ?session .
-  { ?triple devkg:tripleSubject ?e . ?e rdfs:label ?label . }
-  UNION
-  { ?triple devkg:tripleObject ?e . ?e rdfs:label ?label . }
-  FILTER(CONTAINS(LCASE(STR(?label)), "TOPIC_LOWER"))
-  OPTIONAL { ?session devkg:hasSourcePlatform ?platform }
-  OPTIONAL { ?session dcterms:created ?created }
-  OPTIONAL { ?session devkg:hasSourceFile ?sourceFile }
-}
-ORDER BY DESC(?created)
-LIMIT 30
-```
-
-### 7. Cross-Platform Overlap — "What entities appear across platforms?"
-
-```sparql
-SELECT ?label (GROUP_CONCAT(DISTINCT ?platform; separator=", ") AS ?platforms)
-       (COUNT(DISTINCT ?platform) AS ?platformCount) WHERE {
-  ?triple a devkg:KnowledgeTriple ;
-          devkg:tripleSubject ?e ;
-          devkg:extractedInSession ?session .
-  ?session devkg:hasSourcePlatform ?platform .
-  ?e rdfs:label ?label .
-  FILTER(LANG(?label) = "")
-}
-GROUP BY ?label
-HAVING(COUNT(DISTINCT ?platform) > 1)
-ORDER BY DESC(?platformCount)
-LIMIT 40
-```
-
-### 8. Wikidata Enrichment — "What is X?"
-
-```sparql
-SELECT ?label ?wikidataURI ?description WHERE {
-  ?entity a devkg:Entity ;
-          rdfs:label ?label ;
-          owl:sameAs ?wikidataURI .
-  FILTER(STRSTARTS(STR(?wikidataURI), "http://www.wikidata.org"))
-  FILTER(CONTAINS(LCASE(STR(?label)), "ENTITY_LOWER"))
-  FILTER(LANG(?label) = "")
-  OPTIONAL { ?entity dcterms:description ?description }
-}
-LIMIT 20
-```
-
-### 9. Full-Text Content Search — "Find messages mentioning keyword X"
-
-Searches **both** user and assistant messages (assistant text holds most extractable knowledge).
-
-```sparql
-SELECT ?platform ?created ?sourceFile
-       (SUBSTR(REPLACE(STR(?content), "\n", " "), 1, 200) AS ?snippet)
-WHERE {
-  ?msg a ?msgType ;
-       sioc:content ?content ;
-       sioc:has_container ?session .
-  FILTER(?msgType IN (devkg:AssistantMessage, devkg:UserMessage))
-  OPTIONAL { ?session dcterms:created ?created }
-  OPTIONAL { ?session devkg:hasSourcePlatform ?platform }
-  OPTIONAL { ?session devkg:hasSourceFile ?sourceFile }
-  FILTER(CONTAINS(LCASE(?content), "KEYWORD_LOWER"))
-}
-ORDER BY DESC(?created)
-LIMIT 20
-```
-
-### 10. Session Insight Pack — "Summarize what session S knew"
-
-Given a session URI or `sourceFile`, return predicate mix + sample provenance facts (no JSONL required for a light summary).
-
-```sparql
-SELECT ?pred (COUNT(?kt) AS ?n) WHERE {
-  ?sess devkg:hasSourceFile ?sourceFile .
-  FILTER(CONTAINS(STR(?sourceFile), "SESSION_PATH_FRAGMENT"))
+SELECT ?label (COUNT(DISTINCT ?platform) AS ?n) WHERE {
   ?kt a devkg:KnowledgeTriple ;
-      devkg:extractedInSession ?sess ;
-      devkg:triplePredicateLabel ?pred .
+      devkg:tripleSubject ?e ; devkg:extractedInSession ?sess .
+  ?e rdfs:label ?label . FILTER(LANG(?label)="")
+  ?sess devkg:hasSourcePlatform ?platform .
 }
-GROUP BY ?pred
-ORDER BY DESC(?n)
-LIMIT 24
+GROUP BY ?label HAVING(COUNT(DISTINCT ?platform) >= 3)
+ORDER BY DESC(?n) LIMIT 20
 ```
 
-Follow with sample facts:
+### T2. Hub detection — "most connected entities"
 
 ```sparql
-SELECT ?subj ?pred ?obj
-       (SUBSTR(REPLACE(STR(?content), "\n", " "), 1, 160) AS ?snippet)
-WHERE {
-  ?sess devkg:hasSourceFile ?sourceFile .
-  FILTER(CONTAINS(STR(?sourceFile), "SESSION_PATH_FRAGMENT"))
-  ?kt a devkg:KnowledgeTriple ;
-      devkg:extractedInSession ?sess ;
-      devkg:tripleSubject ?s ;
-      devkg:tripleObject ?o ;
-      devkg:triplePredicateLabel ?pred ;
-      devkg:extractedFrom ?msg .
+SELECT ?label (COUNT(?kt) AS ?deg) WHERE {
+  { ?kt devkg:tripleSubject ?e } UNION { ?kt devkg:tripleObject ?e }
+  ?e rdfs:label ?label . FILTER(LANG(?label)="")
+}
+GROUP BY ?label ORDER BY DESC(?deg) LIMIT 20
+```
+
+### T3. Wikidata enrichment — "what is X?" (federated)
+
+```sparql
+SELECT ?localLabel ?desc WHERE {
+  ?e a devkg:Entity ; rdfs:label ?localLabel ; owl:sameAs ?wd .
+  FILTER(LANG(?localLabel)="")
+  SERVICE <https://query.wikidata.org/sparql> {
+    ?wd <http://schema.org/description> ?desc .
+    FILTER(LANG(?desc) = "en")
+  }
+} LIMIT 20
+```
+
+Bind `?e` via exact label first when enriching one entity. Only federate after
+local resolution — never as a discovery step.
+
+### T4. User prompt behind an assertion
+
+```sparql
+SELECT ?userContent ?asstCreated WHERE {
+  ?s rdfs:label "ENTITY_LABEL" .
+  ?kt devkg:tripleSubject ?s ; devkg:extractedFrom ?msg .
+  ?msg devkg:hasParentMessage ?parent .
+  OPTIONAL { ?parent sioc:content ?userContent }
+  OPTIONAL { ?msg dcterms:created ?asstCreated }
+} ORDER BY DESC(?asstCreated) LIMIT 10
+```
+
+### T5. Session insight pack — "summarize what session S knew"
+
+Only on explicit request. Resolve the session URI first (via `hasSourceFile` or
+timestamp), then:
+
+```sparql
+SELECT ?subj ?pred ?obj WHERE {
+  ?kt devkg:extractedInSession <SESSION_URI> ;
+      devkg:tripleSubject ?s ; devkg:triplePredicateLabel ?pred ;
+      devkg:tripleObject ?o .
   ?s rdfs:label ?subj . ?o rdfs:label ?obj .
-  FILTER(LANG(?subj) = "" && LANG(?obj) = "")
-  OPTIONAL { ?msg sioc:content ?content }
-}
-LIMIT 15
+  FILTER(LANG(?subj)="" && LANG(?obj)="")
+} LIMIT 100
 ```
 
-### 11. 2-Hop Neighborhood — "What connects to X and what connects to those?"
+---
 
-Traverses outbound edges from X, then follows outbound edges from each neighbor. Shows the subgraph reachable in 2 hops.
+## Wikidata Traversal (after local resolution)
 
-```sparql
-SELECT DISTINCT ?aLabel ?p1 ?bLabel ?p2 ?cLabel WHERE {
-  ?t1 a devkg:KnowledgeTriple ;
-       devkg:tripleSubject ?a ;
-       devkg:triplePredicateLabel ?p1 ;
-       devkg:tripleObject ?b .
-  ?a rdfs:label ?aLabel .
-  ?b rdfs:label ?bLabel .
-  FILTER(LANG(?aLabel) = "" && LANG(?bLabel) = "")
-  FILTER(CONTAINS(LCASE(?aLabel), "ENTITY_LOWER"))
-  OPTIONAL {
-    ?t2 a devkg:KnowledgeTriple ;
-         devkg:tripleSubject ?b ;
-         devkg:triplePredicateLabel ?p2 ;
-         devkg:tripleObject ?c .
-    ?c rdfs:label ?cLabel .
-    FILTER(LANG(?cLabel) = "")
-  }
-}
-ORDER BY ?bLabel ?cLabel
-LIMIT 40
-```
+Many entities carry `owl:sameAs` links to Wikidata QIDs. Cross into Wikidata's
+public endpoint to learn what the local graph does not hold: kinds,
+alternatives, categories, disambiguation.
 
-For bidirectional 2-hop (also follows inbound edges), add a second UNION branch that reverses subject/object in each hop.
-
-### 12. Hub Detection — "What are the most connected entities?"
-
-```sparql
-SELECT ?label (COUNT(DISTINCT ?triple) AS ?degree) WHERE {
-  {
-    ?triple a devkg:KnowledgeTriple ;
-            devkg:tripleSubject ?e .
-    ?e rdfs:label ?label .
-    FILTER(LANG(?label) = "")
-  } UNION {
-    ?triple a devkg:KnowledgeTriple ;
-            devkg:tripleObject ?e .
-    ?e rdfs:label ?label .
-    FILTER(LANG(?label) = "")
-  }
-}
-GROUP BY ?label
-ORDER BY DESC(?degree)
-LIMIT 20
-```
-
-### 13. Cross-Session Entity Overlap — "What sessions share knowledge?"
-
-```sparql
-SELECT ?s1File ?s2File
-       (COUNT(DISTINCT ?label) AS ?shared)
-       (GROUP_CONCAT(DISTINCT ?label; separator=", ") AS ?sharedEntities)
-WHERE {
-  ?t1 a devkg:KnowledgeTriple ;
-      devkg:tripleSubject ?e1 ;
-      devkg:extractedInSession ?sess1 .
-  ?t2 a devkg:KnowledgeTriple ;
-      devkg:tripleSubject ?e2 ;
-      devkg:extractedInSession ?sess2 .
-  ?e1 rdfs:label ?label .
-  ?e2 rdfs:label ?label .
-  FILTER(LANG(?label) = "")
-  FILTER(STR(?sess1) < STR(?sess2))
-  OPTIONAL { ?sess1 devkg:hasSourceFile ?s1File }
-  OPTIONAL { ?sess2 devkg:hasSourceFile ?s2File }
-}
-GROUP BY ?s1File ?s2File
-HAVING(COUNT(DISTINCT ?label) > 2)
-ORDER BY DESC(?shared)
-LIMIT 10
-```
-
-### 14. Path Discovery — "How does X connect to Y?" (via intermediate entities)
-
-```sparql
-SELECT DISTINCT ?p1 ?midLabel ?p2 WHERE {
-  {
-    ?t1 a devkg:KnowledgeTriple ;
-        devkg:tripleSubject ?a ;
-        devkg:triplePredicateLabel ?p1 ;
-        devkg:tripleObject ?mid .
-    ?t2 a devkg:KnowledgeTriple ;
-        devkg:tripleSubject ?mid ;
-        devkg:triplePredicateLabel ?p2 ;
-        devkg:tripleObject ?b .
-  } UNION {
-    ?t1 a devkg:KnowledgeTriple ;
-        devkg:tripleSubject ?mid ;
-        devkg:triplePredicateLabel ?p1 ;
-        devkg:tripleObject ?a .
-    ?t2 a devkg:KnowledgeTriple ;
-        devkg:tripleSubject ?mid ;
-        devkg:triplePredicateLabel ?p2 ;
-        devkg:tripleObject ?b .
-  } UNION {
-    ?t1 a devkg:KnowledgeTriple ;
-        devkg:tripleSubject ?a ;
-        devkg:triplePredicateLabel ?p1 ;
-        devkg:tripleObject ?mid .
-    ?t2 a devkg:KnowledgeTriple ;
-        devkg:tripleSubject ?b ;
-        devkg:triplePredicateLabel ?p2 ;
-        devkg:tripleObject ?mid .
-  }
-  ?a rdfs:label ?aLabel .
-  ?b rdfs:label ?bLabel .
-  ?mid rdfs:label ?midLabel .
-  FILTER(LANG(?aLabel) = "" && LANG(?bLabel) = "" && LANG(?midLabel) = "")
-  FILTER(CONTAINS(LCASE(?aLabel), "ENTITY_X"))
-  FILTER(CONTAINS(LCASE(?bLabel), "ENTITY_Y"))
-  FILTER(?a != ?b && ?a != ?mid && ?mid != ?b)
-}
-LIMIT 20
-```
-
-Present as: `ENTITY_X --p1--> intermediate --p2--> ENTITY_Y`
-
-### 15. Project Knowledge Map — "What does project X know about?"
-
-```sparql
-SELECT ?label (COUNT(DISTINCT ?triple) AS ?mentions) WHERE {
-  ?session devkg:belongsToProject ?project .
-  ?project rdfs:label ?projectLabel .
-  FILTER(CONTAINS(LCASE(?projectLabel), "PROJECT_LOWER"))
-  ?triple a devkg:KnowledgeTriple ;
-          devkg:extractedInSession ?session .
-  { ?triple devkg:tripleSubject ?e . ?e rdfs:label ?label . }
-  UNION
-  { ?triple devkg:tripleObject ?e . ?e rdfs:label ?label . }
-  FILTER(LANG(?label) = "")
-}
-GROUP BY ?label
-ORDER BY DESC(?mentions)
-LIMIT 30
-```
-
-### 16. Sibling Entities — "What else uses/requires/enables the same thing as X?"
-
-```sparql
-SELECT DISTINCT ?siblingLabel ?predicate ?sharedLabel WHERE {
-  ?t1 a devkg:KnowledgeTriple ;
-      devkg:tripleSubject ?x ;
-      devkg:triplePredicateLabel ?predicate ;
-      devkg:tripleObject ?shared .
-  ?t2 a devkg:KnowledgeTriple ;
-      devkg:tripleSubject ?sibling ;
-      devkg:triplePredicateLabel ?predicate ;
-      devkg:tripleObject ?shared .
-  ?x rdfs:label ?xLabel .
-  ?sibling rdfs:label ?siblingLabel .
-  ?shared rdfs:label ?sharedLabel .
-  FILTER(LANG(?xLabel) = "" && LANG(?siblingLabel) = "" && LANG(?sharedLabel) = "")
-  FILTER(CONTAINS(LCASE(?xLabel), "ENTITY_LOWER"))
-  FILTER(?x != ?sibling)
-}
-ORDER BY ?predicate ?sharedLabel
-LIMIT 40
-```
-
-## Wikidata Graph Traversal
-
-Many entities in the local graph have `owl:sameAs` links to Wikidata QIDs. You can **cross into Wikidata's public SPARQL endpoint** to discover knowledge that doesn't exist locally — drug classes, software ecosystems, related technologies, disambiguation, etc.
-
-**Wikidata endpoint:** `https://query.wikidata.org/sparql`
-
-**Execution pattern** (same as local, but different URL + requires User-Agent header):
+**Endpoint:** `https://query.wikidata.org/sparql` (same pattern as local, plus a
+User-Agent header):
 
 ```bash
 curl -s -X POST 'https://query.wikidata.org/sparql' \
@@ -629,18 +657,18 @@ curl -s -X POST 'https://query.wikidata.org/sparql' \
   | jq -r '...'
 ```
 
-**Rate limits:** Wikidata allows ~60 requests/minute for anonymous users. Add 1-second delay between queries if doing batch lookups.
+**Rate limits:** ~60 requests/minute anonymous. Add a 1-second delay between
+queries in batch lookups.
 
-### Workflow: Local → Wikidata → Back to Local
+### Workflow: Local → Wikidata → back to Local
 
-1. **Start local:** Use Template 1 to find what you know about entity X
-2. **Get QID:** Use Template 8 to retrieve the `owl:sameAs` Wikidata URI
-3. **Cross to Wikidata:** Use the QID in Wikidata templates below to discover new knowledge
-4. **Come back:** Use what you learned to ask better local queries (e.g., discovered a peer → check if it exists locally)
+1. **Start local:** climb the ladder to the exact entity URI.
+2. **Get QID:** read its `owl:sameAs` Wikidata URI (as in T3).
+3. **Cross to Wikidata:** use the QID in W1–W6.
+4. **Come back:** use what you learned to ask better local queries (e.g. a
+   discovered peer → does it exist locally?).
 
-### W1. Entity Properties — "What does Wikidata know about QID?"
-
-Returns all direct properties with human-readable labels. Use this first to understand what's available.
+### W1. Entity properties — "what does Wikidata know about QID?"
 
 ```sparql
 SELECT ?propLabel ?valLabel WHERE {
@@ -650,19 +678,13 @@ SELECT ?propLabel ?valLabel WHERE {
 } LIMIT 30
 ```
 
-Key properties to look for:
-- `instance of` (P31) — what kind of thing it is
-- `subclass of` (P279) — broader category
-- `has use` (P366) — what it's used for
-- `programmed in` (P277) — implementation language (software)
-- `uses` (P2283) — technologies it depends on
-- `part of` (P361) — larger system it belongs to
-- `ATC code` (P267) — drug classification (medications)
-- `route of administration` (P636) — how a drug is taken
+Key properties: `instance of` (P31), `subclass of` (P279), `has use` (P366),
+`programmed in` (P277), `uses` (P2283), `part of` (P361).
 
-### W2. Peer Discovery — "What else is the same kind of thing as X?"
+### W2. Peer discovery — "what else is the same kind of thing as X?"
 
-Given a QID, finds its `instance of` class, then finds all other instances of that class. Discovers alternatives and competitors.
+Finds X's `instance of` class, then other instances of it: alternatives and
+competitors.
 
 ```sparql
 SELECT ?peerLabel ?peerDescription WHERE {
@@ -673,13 +695,12 @@ SELECT ?peerLabel ?peerDescription WHERE {
 } LIMIT 20
 ```
 
-Examples:
-- Neo4j (Q1628290) → `instance of: graph database management system` → finds ArangoDB, JanusGraph, Amazon Neptune, Dgraph, etc.
-- Fosfomycin (Q183554) → `instance of: type of chemical entity` → (too broad, use P2868 "subject has role" or ATC code instead)
+If the class is too broad (e.g. "type of chemical entity"), use a more specific
+property from W1 instead of P31.
 
-### W3. Disambiguation — "Is this the right entity?"
+### W3. Disambiguation — "is this the right entity?"
 
-When an entity label is ambiguous, fetch the Wikidata description to verify. Use this before trusting an `owl:sameAs` link.
+Fetch the description before trusting an `owl:sameAs` link on an ambiguous label.
 
 ```sparql
 SELECT ?label ?description WHERE {
@@ -690,9 +711,7 @@ SELECT ?label ?description WHERE {
 }
 ```
 
-### W4. Broader Categories — "What category tree does X belong to?"
-
-Traverses `subclass of` (P279) upward to find the classification hierarchy.
+### W4. Broader categories — "what category tree does X belong to?"
 
 ```sparql
 SELECT ?classLabel ?superClassLabel WHERE {
@@ -702,9 +721,9 @@ SELECT ?classLabel ?superClassLabel WHERE {
 } LIMIT 20
 ```
 
-### W5. Relationship Bridge — "How do two entities connect in Wikidata?"
+### W5. Relationship bridge — "how do X and Y connect in Wikidata?"
 
-When two local entities have Wikidata links but no direct local connection, check if Wikidata knows a relationship.
+For two linked entities with no local connection. Direct link first:
 
 ```sparql
 SELECT ?propLabel WHERE {
@@ -714,7 +733,7 @@ SELECT ?propLabel WHERE {
 }
 ```
 
-If no direct link, try 2-hop:
+Then 2-hop:
 
 ```sparql
 SELECT ?propLabel1 ?midLabel ?propLabel2 WHERE {
@@ -726,56 +745,55 @@ SELECT ?propLabel1 ?midLabel ?propLabel2 WHERE {
 } LIMIT 10
 ```
 
-### W6. Batch QID Lookup — "Enrich all linked entities at once"
+### W6. Batch QID lookup — "enrich many linked entities at once"
 
-First get all QIDs from the local graph, then query Wikidata for their classes in one request.
-
-**Step 1 (local):** Extract QIDs
+**Step 1 (local):** collect QIDs (bound the set first; never pull all).
 
 ```sparql
 SELECT ?label (REPLACE(STR(?wikidata), "http://www.wikidata.org/entity/", "") AS ?qid) WHERE {
   ?e a devkg:Entity ; rdfs:label ?label ; owl:sameAs ?wikidata .
   FILTER(LANG(?label) = "")
   FILTER(STRSTARTS(STR(?wikidata), "http://www.wikidata.org"))
-}
+} LIMIT 50
 ```
 
-**Step 2 (Wikidata):** Get classes for multiple QIDs at once (use VALUES clause):
+**Step 2 (Wikidata):** classes for many QIDs in one request:
 
 ```sparql
 SELECT ?item ?itemLabel ?classLabel WHERE {
-  VALUES ?item { wd:Q1628290 wd:Q183554 wd:Q28865 }
+  VALUES ?item { wd:QID_1 wd:QID_2 wd:QID_3 }
   ?item wdt:P31 ?class .
   SERVICE wikibase:label { bd:serviceParam wikibase:language "en" }
 }
 ```
 
-### When to Use Wikidata Traversal
+### When to use Wikidata
 
-| Question | Local enough? | Use Wikidata? |
-|----------|--------------|---------------|
-| "What does X integrate with?" | Yes (Template 1) | No |
-| "What kind of thing is X?" | Maybe (if `isTypeOf` exists) | **Yes** (W1, W4) |
-| "What are alternatives to X?" | Maybe (if `alternativeTo` exists) | **Yes** (W2) |
+| Question | Local enough? | Wikidata? |
+|---|---|---|
+| "What does X integrate with?" | Yes (ladder) | No |
+| "What kind of thing is X?" | Maybe (`isTypeOf`) | **Yes** (W1, W4) |
+| "What are alternatives to X?" | Maybe (`alternativeTo`) | **Yes** (W2) |
 | "Is this the right entity?" | No | **Yes** (W3) |
 | "How does X relate to Y globally?" | No | **Yes** (W5) |
-| "What drug class is X in?" | No | **Yes** (W1 → ATC code, P2868) |
 | "What language is X written in?" | Maybe | **Yes** (W1 → P277) |
 
-## Tips
+---
 
-- **Session discovery ("where / which sessions"): always start with Template 5** (topic + intent + provenance). Do not start with label-only Template 6 or grep.
-- Always use `DISTINCT` — duplicate triples exist from lang-tagged vs untagged literals.
-- Always use `FILTER(LANG(?label) = "")` to avoid duplicate rows from lang-tagged literals.
-- Entity labels are lowercase in the graph. Always use `LCASE()` in FILTER for safety.
-- Multi-signal filters beat single keywords: topic (`linkedin`) **and** intent (`profile`, `career`, `roberto`).
-- For "What integrates with X?" questions, use Template 1 (bidirectional) — the relationship may be stored in either direction.
-- `KnowledgeTriple` nodes carry provenance: `extractedFrom` → source message, `extractedInSession` → session. Always project these when the user needs *where*.
-- `sioc:content` is capped at ~2000 chars — enough to locate and lightly reason; open JSONL only for full fidelity.
-- When following `hasSourceFile`, **normalize the path first**. If `PRUNED`, reconstruct from triples — do not grep.
-- If Fuseki returned provenance hits, **do not** fall back to grep.
-- Combine templates: e.g., Template 5 → Template 10 (session insight) → Template 8 (Wikidata) as needed.
-- **Start with Template 12 (hubs)** when exploring an unfamiliar graph.
-- **Use Template 14 (path discovery)** before concluding two concepts are unrelated.
-- **Use Template 16 (siblings)** to discover alternatives and peers.
-- Prefer relationship predicates (`uses`, `dependsOn`, `solves`, …) over treating the graph as a tag cloud of labels.
+## Fallback Rule
+
+Grep is a last resort, used only if (a) Fuseki is unreachable, or (b) the full
+ladder — including a Step 0 probe with generous synonyms — returned nothing:
+
+```bash
+grep -rli "keyword" ~/.claude/projects ~/.pi/agent/sessions ~/.cursor/projects 2>/dev/null | head -20
+```
+
+State explicitly that the answer is grep-based, not graph-backed. Never claim
+graph provenance without querying the graph.
+
+## Result Formatting
+
+Present SPARQL results as compact markdown tables. Lead with the answer and its
+evidence (triple + timestamp + platform), not with file paths. Never dump raw
+JSON.
