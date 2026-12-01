@@ -34,3 +34,9 @@ logs/*.log
 _scripts/*.log
 _scripts/benchmark_results*.json
 _scripts/__pycache__/
+
+# Private working areas (papers, conference submissions, drafts, narration audio)
+conference/
+paper/
+drafts/
+*.mp3
