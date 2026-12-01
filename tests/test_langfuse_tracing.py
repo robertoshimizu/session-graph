@@ -12,7 +12,12 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from pipeline import agentic_linker_langgraph as linker
-from pipeline.llm_providers import _mask_trace_spans, get_langfuse_client, traced_model_call
+from pipeline.llm_providers import (
+    _mask_trace_spans,
+    _redact_trace_payload,
+    get_langfuse_client,
+    traced_model_call,
+)
 from pipeline.triple_extraction import extract_triples_gemini
 
 
@@ -36,7 +41,8 @@ def run_probe(session_id):
         usage_metadata={"input_tokens": 12, "output_tokens": 8, "total_tokens": 20},
     )]))
     triples = extract_triples_gemini(
-        extraction_model, "Synthetic source text for trace verification.", trace_metadata=metadata,
+        extraction_model, "Synthetic source text for trace verification. env-fixture-value",
+        trace_metadata=metadata,
     )
     assert len(triples) == 1
 
@@ -54,11 +60,12 @@ def run_probe(session_id):
     assert match.qid == "Q1"
 
 
-def test_langfuse_exports_both_paths_without_payloads(monkeypatch):
+def test_langfuse_exports_both_paths_with_redacted_payloads(monkeypatch):
     monkeypatch.setenv("LANGFUSE_TRACING_ENABLED", "true")
     monkeypatch.setenv("LANGFUSE_MEDIA_UPLOAD_ENABLED", "false")
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "test-public")
     monkeypatch.setenv("LANGFUSE_SECRET_KEY", "test-secret")
+    monkeypatch.setenv("SYNTHETIC_API_KEY", "env-fixture-value")
     monkeypatch.setenv("LANGFUSE_SAMPLE_RATE", "1")
     exporter = InMemorySpanExporter()
     client = Langfuse(
@@ -80,17 +87,34 @@ def test_langfuse_exports_both_paths_without_payloads(monkeypatch):
         assert extraction.attributes["session.id"] == "synthetic-session"
         assert extraction.attributes["langfuse.trace.name"] == "devkg.triple_extraction"
         assert extraction.attributes["langfuse.observation.metadata.attempt"] == "1"
-        assert any(
-            span.name == "search_wikidata" and span.parent is not None
-            and span.context.trace_id == linking.context.trace_id
-            for span in spans
-        )
-        assert all(
-            key not in span.attributes for span in spans
-            for key in ("langfuse.observation.input", "langfuse.observation.output")
-        )
+        tool = next(span for span in spans if span.name == "search_wikidata")
+        assert tool.parent is not None and tool.context.trace_id == linking.context.trace_id
+        input_key, output_key = "langfuse.observation.input", "langfuse.observation.output"
+        assert "Synthetic source text" in extraction.attributes[input_key]
+        assert "[REDACTED]" in extraction.attributes[input_key]
+        assert "isTypeOf" in extraction.attributes[output_key]
+        assert "Synthetic context" in linking.attributes[input_key]
+        assert "Synthetic match" in linking.attributes[output_key]
+        assert "Synthetic entity" in tool.attributes[input_key]
+        assert "results" in tool.attributes[output_key]
+        assert all("env-fixture-value" not in str(span.attributes) for span in spans)
     finally:
         client.shutdown()
+
+
+@pytest.mark.parametrize("payload,marker", [
+    ('{"data":{"accessToken":"nested-fixture"},"label":"Python"}', "nested-fixture"),
+    ("Python example\nCookie: session=cookie-fixture; flags=secure", "cookie-fixture"),
+    ("Python request to https://example.invalid/?token=query-fixture", "query-fixture"),
+    ("Python config\nPASSWORD=\"quoted fixture\"", "quoted fixture"),
+    ("Python config uses postgresql://connection-fixture/db", "connection-fixture"),
+    ("Python key\n-----BEGIN OPENSSH PRIVATE KEY-----\nkey-fixture\n"
+     "-----END OPENSSH PRIVATE KEY-----", "key-fixture"),
+])
+def test_trace_payload_redacts_credentials_and_preserves_text(payload, marker):
+    cleaned = _redact_trace_payload(payload, known_secrets=None)
+    assert isinstance(cleaned, str)
+    assert "Python" in cleaned and "[REDACTED]" in cleaned and marker not in cleaned
 
 
 @pytest.mark.parametrize("disabled,keys_present", [(True, True), (False, False)])

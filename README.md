@@ -404,7 +404,7 @@ LANGFUSE_BASE_URL=https://cloud.langfuse.com
 
 Fireworks requires an explicit model ID in `LLM_MODEL`. The default is `accounts/fireworks/models/glm-5p3-flash` ($0.15/$0.50 per M tokens as of November 2026), which is used for both triple extraction and Wikidata linking. It replaced `gpt-oss-120b`, which Fireworks decommissioned in November 2026, and has not yet been run through the benchmark script (`_scripts/benchmark_models.py`). Gemini uses Vertex AI automatically when `GOOGLE_CLOUD_PROJECT` or `ANTHROPIC_VERTEX_PROJECT_ID` is configured; otherwise it uses the Gemini API key.
 
-Langfuse traces use `devkg.triple_extraction` and `devkg.wikidata_linking` as their names. They capture model identity, token usage when the provider reports it, timing, tool calls, and available platform, session, message, source-path, and project metadata. The export excludes raw inputs, outputs, and error messages. Set `LANGFUSE_TRACING_ENABLED=false` to disable tracing.
+Langfuse traces use `devkg.triple_extraction` and `devkg.wikidata_linking` as their names. They capture prompts, model replies, Wikidata tool inputs and results, timing, token usage when reported, and available provenance. The exporter redacts credential values from the process environment and recognized secret patterns before sending payload text. Set `LANGFUSE_TRACING_ENABLED=false` to disable tracing.
 
 ## Example SPARQL Queries
 
