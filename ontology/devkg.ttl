@@ -341,14 +341,14 @@ devkg:integratesWith a owl:ObjectProperty ;
     rdfs:range devkg:Entity .
 
 devkg:broader a owl:ObjectProperty ;
-    rdfs:subPropertyOf skos:broader ;
+    rdfs:subPropertyOf skos:narrower ;
     rdfs:label "broader"@en ;
     rdfs:comment "X is a broader concept than Y (generalization)."@en ;
     rdfs:domain devkg:Entity ;
     rdfs:range devkg:Entity .
 
 devkg:narrower a owl:ObjectProperty ;
-    rdfs:subPropertyOf skos:narrower ;
+    rdfs:subPropertyOf skos:broader ;
     rdfs:label "narrower"@en ;
     rdfs:comment "X is a narrower concept than Y (specialization)."@en ;
     rdfs:domain devkg:Entity ;

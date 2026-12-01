@@ -247,8 +247,8 @@ digraph DevKG_Ontology {
                         provides
                     </TD>
                     <TD ALIGN="LEFT" VALIGN="TOP" COLSPAN="2">
-                        <FONT COLOR="#C0392B"><B>broader</B>  (skos:broader)</FONT><BR/>
-                        <FONT COLOR="#C0392B"><B>narrower</B>  (skos:narrower)</FONT><BR/>
+                        <FONT COLOR="#C0392B"><B>broader</B>  (skos:narrower)</FONT><BR/>
+                        <FONT COLOR="#C0392B"><B>narrower</B>  (skos:broader)</FONT><BR/>
                         <FONT COLOR="#C0392B"><B>relatedTo</B>  (skos:related)</FONT>
                     </TD>
                 </TR>

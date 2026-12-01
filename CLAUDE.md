@@ -72,8 +72,8 @@ Closed-world design: the LLM is instructed to use ONLY these predicates. A norma
 
 - `devkg:isPartOf` -> `rdfs:subPropertyOf dcterms:isPartOf`
 - `devkg:hasPart` -> `rdfs:subPropertyOf dcterms:hasPart`
-- `devkg:broader` -> `rdfs:subPropertyOf skos:broader`
-- `devkg:narrower` -> `rdfs:subPropertyOf skos:narrower`
+- `devkg:broader` -> `rdfs:subPropertyOf skos:narrower` (X is more general than Y, so Y is narrower)
+- `devkg:narrower` -> `rdfs:subPropertyOf skos:broader` (X is more specific than Y, so Y is broader)
 - `devkg:relatedTo` -> `rdfs:subPropertyOf skos:related`
 
 **Custom predicates (19):** `uses`, `dependsOn`, `enables`, `implements`, `extends`, `alternativeTo`, `solves`, `produces`, `configures`, `composesWith`, `provides`, `requires`, `isTypeOf`, `builtWith`, `deployedOn`, `storesIn`, `queriedWith`, `integratesWith`, `servesAs`
