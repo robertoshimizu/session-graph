@@ -183,6 +183,15 @@ def create_project_node(g: Graph, project_slug: str, label: str | None = None) -
 # Knowledge Triple Helpers
 # =============================================================================
 
+def _add_entity(g: Graph, uri: URIRef, name: str) -> None:
+    """The first spelling seen becomes rdfs:label; later spellings become skos:altLabel."""
+    if (uri, RDF.type, DEVKG.Entity) not in g:
+        g.add((uri, RDF.type, DEVKG.Entity))
+        g.add((uri, RDFS.label, Literal(name)))
+    elif (uri, RDFS.label, Literal(name)) not in g:
+        g.add((uri, SKOS.altLabel, Literal(name)))
+
+
 def add_triples_to_graph(
     g: Graph,
     msg_uri: URIRef,
@@ -205,14 +214,8 @@ def add_triples_to_graph(
         subj_uri = entity_uri(subj_name)
         obj_uri = entity_uri(obj_name)
 
-        # Create Entity nodes if not already present
-        if (subj_uri, RDF.type, DEVKG.Entity) not in g:
-            g.add((subj_uri, RDF.type, DEVKG.Entity))
-            g.add((subj_uri, RDFS.label, Literal(subj_name)))
-
-        if (obj_uri, RDF.type, DEVKG.Entity) not in g:
-            g.add((obj_uri, RDF.type, DEVKG.Entity))
-            g.add((obj_uri, RDFS.label, Literal(obj_name)))
+        _add_entity(g, subj_uri, subj_name)
+        _add_entity(g, obj_uri, obj_name)
 
         # Direct edge: subject --predicate--> object
         pred_uri = DEVKG[pred_name]
