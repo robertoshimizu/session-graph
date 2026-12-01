@@ -13,3 +13,4 @@ langsmith>=0.3,<1.0
 langfuse>=5.2,<6.0
 pydantic>=2.0.0
 watchdog>=4.0.0
+numpy>=1.26

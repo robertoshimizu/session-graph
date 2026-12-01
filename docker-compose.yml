@@ -43,6 +43,7 @@ services:
       - RABBITMQ_URL=amqp://devkg:devkg@rabbitmq:5672/
       - FUSEKI_URL=http://fuseki:3030
       - FUSEKI_DATASET=devkg
+      - OLLAMA_URL=http://host.docker.internal:11434
     env_file:
       - .env
     volumes:
