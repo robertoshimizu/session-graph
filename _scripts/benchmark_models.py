@@ -119,12 +119,12 @@ CANDIDATES = [
         "note": "cheapest non-Gemini",
     },
     {
-        "id": "gpt-oss-120b",
+        "id": "glm-5p3-flash",
         "provider": "fireworks",
-        "model": "accounts/fireworks/models/gpt-oss-120b",
-        "price_in": 0.15, "price_out": 0.60,
+        "model": "accounts/fireworks/models/glm-5p3-flash",
+        "price_in": 0.15, "price_out": 0.50,
         "workloads": ["extraction", "linking"],
-        "note": "OpenAI open-weight on Fireworks",
+        "note": "Z.ai GLM flash tier on Fireworks; pipeline default",
     },
     {
         "id": "qwen3p7-plus",

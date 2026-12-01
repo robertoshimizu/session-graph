@@ -2,6 +2,14 @@
 
 All notable changes to session-graph are documented here.
 
+## [Unreleased]
+
+### Changed
+- Default Fireworks model is now `accounts/fireworks/models/glm-5p3-flash` for both triple extraction and Wikidata linking (`.env.example`, the linker's built-in default, the benchmark candidate list, README). It has not been run through the benchmark script yet.
+
+### Fixed
+- `gpt-oss-120b` was decommissioned by Fireworks. From 2026-11-22 every extraction and linking call returned `404 Model not found`, and the failure was silent: a failed call is treated as "no triples" and the job still logs `[DONE]`. Messages processed in that window have an empty result in the triple cache and are not re-extracted automatically.
+
 ## [0.12.0] - 2026-07-29
 
 ### Changed
