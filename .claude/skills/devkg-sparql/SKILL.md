@@ -485,16 +485,39 @@ PREFIX wd:      <http://www.wikidata.org/entity/>
 | `devkg:hasWorkingDirectory` | Session | Project directory |
 | `owl:sameAs` | Entity | Wikidata URI (e.g. `wd:Q28865`) |
 
-### Knowledge predicates (24, closed vocabulary)
+### Knowledge predicates (closed vocabulary, read from the ontology)
 
-`uses`, `dependsOn`, `enables`, `isPartOf`, `hasPart`, `implements`, `extends`,
-`alternativeTo`, `solves`, `produces`, `configures`, `composesWith`,
-`provides`, `requires`, `isTypeOf`, `builtWith`, `deployedOn`, `storesIn`,
-`queriedWith`, `integratesWith`, `broader`, `narrower`, `relatedTo`, `servesAs`
+The ontology (`ontology/devkg.ttl`) is loaded in the graph, so read the
+vocabulary from it instead of a hardcoded list. Before choosing predicates
+for Step 1 or a `?pred IN (...)` filter, list them with their meaning and
+standard mapping (24 rows, sub-second):
 
-Stored BOTH as direct Entity→Entity edges and as `triplePredicateLabel` strings
-on reified nodes. Query the reified form when you need provenance; the direct
-form for pure traversal.
+```sparql
+PREFIX devkg: <http://devkg.local/ontology#>
+PREFIX rdfs:  <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX owl:   <http://www.w3.org/2002/07/owl#>
+SELECT ?pred ?comment ?super WHERE {
+  ?p a owl:ObjectProperty ; rdfs:domain devkg:Entity ; rdfs:range devkg:Entity ;
+     rdfs:comment ?comment .
+  OPTIONAL { ?p rdfs:subPropertyOf ?super }
+  BIND(STRAFTER(STR(?p), "#") AS ?pred)
+} ORDER BY ?pred
+```
+
+Pick predicates by their `rdfs:comment` (e.g. "X is deployed on platform or
+infrastructure Y" → `deployedOn`), not by guessing from the name.
+
+To query by a standard vocabulary, follow `rdfs:subPropertyOf` — e.g. every
+SKOS-related edge, whatever its devkg name:
+
+```sparql
+?p rdfs:subPropertyOf* skos:related .
+?s ?p ?o .
+```
+
+Predicates are stored BOTH as direct Entity→Entity edges and as
+`triplePredicateLabel` strings on reified nodes. Query the reified form when
+you need provenance; the direct form for pure traversal.
 
 ---
 
