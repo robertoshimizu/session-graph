@@ -517,6 +517,10 @@ def _parse_triples_response(raw: str) -> list[dict] | None:
 
 
 MAX_RETRIES = 2
+
+
+class ExtractionError(RuntimeError):
+    """The LLM call failed; the message must be retried, not cached."""
 # Input character limits: first attempt and retry
 _INITIAL_MAX_CHARS = 1500
 _RETRY_MAX_CHARS = 1000
@@ -574,7 +578,8 @@ def extract_triples_gemini(
             if attempt < MAX_RETRIES:
                 max_chars = _RETRY_MAX_CHARS
                 continue
-            return []
+            # Never report a failed call as "no triples": callers would cache it.
+            raise ExtractionError(f"LLM call failed after {attempt + 1} attempts: {e}") from e
 
         # Check for truncation before parsing
         was_truncated = _is_truncated(raw)
