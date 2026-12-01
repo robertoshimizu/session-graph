@@ -293,6 +293,28 @@ def _add_stored_wikidata_links(graph) -> None:
         graph.add((entity, OWL.sameAs, wikidata))
 
 
+def _keep_stored_labels(graph) -> None:
+    """Make a new spelling of an entity already in Fuseki a skos:altLabel.
+
+    An entity keeps the rdfs:label it was first stored with.
+    """
+    from rdflib import RDF, RDFS, Literal
+    from rdflib.namespace import SKOS
+
+    from pipeline.common import DEVKG
+    from pipeline.load_fuseki import find_existing_labels
+
+    entities = list(graph.subjects(RDF.type, DEVKG.Entity))
+    stored = find_existing_labels(FUSEKI_URL, FUSEKI_DATASET, entities, auth=FUSEKI_AUTH)
+    for entity, labels in stored.items():
+        for label in list(graph.objects(entity, RDFS.label)):
+            if label.language is None and str(label) not in labels:
+                graph.remove((entity, RDFS.label, label))
+                graph.add((entity, SKOS.altLabel, label))
+        for label in labels:
+            graph.remove((entity, SKOS.altLabel, Literal(label)))
+
+
 def process_message(body: bytes) -> None:
     """Process a single pipeline job."""
     msg = json.loads(body)
@@ -395,6 +417,9 @@ def process_message(body: bytes) -> None:
                 )
             except Exception as e:
                 log("WARN", f"  wikidata linking failed (continuing): {e}")
+
+        # Raises if Fuseki cannot answer, like the message lookup above.
+        _keep_stored_labels(graph)
 
         devkg_triple_count = len(graph)
 

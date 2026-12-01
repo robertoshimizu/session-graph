@@ -14,7 +14,7 @@ from pathlib import Path
 
 import requests
 from rdflib import Literal, URIRef
-from rdflib.namespace import DCTERMS, OWL, XSD
+from rdflib.namespace import DCTERMS, OWL, RDFS, XSD
 
 from pipeline.common import DATA, DEVKG
 
@@ -133,6 +133,40 @@ def find_existing_message_ids(
             existing.add(binding["m"]["value"][len(prefix):])
 
     return existing
+
+
+def find_existing_labels(
+    fuseki_url: str,
+    dataset: str,
+    entity_uris: list[URIRef],
+    auth: tuple[str, str] | None = None,
+    batch_size: int = 500,
+) -> dict[URIRef, set[str]]:
+    """Return the untagged rdfs:label values the entities already have in the dataset.
+
+    Raises requests.RequestException if Fuseki cannot answer.
+    """
+    labels: dict[URIRef, set[str]] = {}
+    unique_uris = list(dict.fromkeys(entity_uris))
+
+    for start in range(0, len(unique_uris), batch_size):
+        values = " ".join(uri.n3() for uri in unique_uris[start:start + batch_size])
+        query = (
+            f"SELECT ?e ?l WHERE {{ VALUES ?e {{ {values} }} "
+            f'?e <{RDFS.label}> ?l . FILTER(LANG(?l) = "") }}'
+        )
+        resp = requests.post(
+            f"{fuseki_url}/{dataset}/sparql",
+            data={"query": query},
+            headers={"Accept": "application/sparql-results+json"},
+            timeout=30,
+            auth=auth,
+        )
+        resp.raise_for_status()
+        for binding in resp.json()["results"]["bindings"]:
+            labels.setdefault(URIRef(binding["e"]["value"]), set()).add(binding["l"]["value"])
+
+    return labels
 
 
 def find_existing_wikidata_links(
