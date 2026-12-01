@@ -47,8 +47,43 @@ def _extract_text_from_content(content) -> str:
     return "\n".join(parts)
 
 
-def build_graph(jsonl_path: str, skip_extraction: bool = False, model=None, developer: str = "developer"):
-    """Parse a Codex JSONL file and build an RDF graph."""
+def list_message_ids(jsonl_path: str) -> list[str]:
+    """Return the message IDs build_graph would assign, in file order."""
+    path = Path(jsonl_path).resolve()
+    session_id = path.stem
+    items = []
+    with open(path, "r") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                raw = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            payload = raw.get("payload") if isinstance(raw.get("payload"), dict) else raw
+            if raw.get("type") == "session_meta":
+                session_id = payload.get("id", session_id)
+            elif raw.get("type") == "response_item" and payload.get("type") == "message":
+                if payload.get("role") in ("user", "assistant"):
+                    items.append(payload)
+    # The positional fallback needs the final session_id, as in build_graph
+    return [item.get("id") or f"{session_id}-msg-{index}" for index, item in enumerate(items)]
+
+
+def build_graph(
+    jsonl_path: str,
+    skip_extraction: bool = False,
+    model=None,
+    developer: str = "developer",
+    known_message_ids: set[str] | None = None,
+):
+    """Parse a Codex JSONL file and build an RDF graph.
+
+    known_message_ids: message IDs already stored in the triplestore. Those
+    messages get no node, no extraction and no triples. None (the default)
+    processes every message.
+    """
     g = create_graph()
 
     path = Path(jsonl_path).resolve()
@@ -115,6 +150,7 @@ def build_graph(jsonl_path: str, skip_extraction: bool = False, model=None, deve
     assistant_count = 0
     triple_count = 0
     cache_hits = 0
+    skipped_count = 0
     message_index = 0
 
     for i, row in enumerate(entries):
@@ -132,6 +168,12 @@ def build_graph(jsonl_path: str, skip_extraction: bool = False, model=None, deve
 
         msg_id = item.get("id") or f"{session_id}-msg-{message_index}"
         message_index += 1
+
+        # Already in the triplestore: add nothing
+        if known_message_ids is not None and msg_id in known_message_ids:
+            skipped_count += 1
+            continue
+
         full_text = _extract_text_from_content(item.get("content"))
 
         msg_uri = create_message_node(
@@ -178,9 +220,10 @@ def build_graph(jsonl_path: str, skip_extraction: bool = False, model=None, deve
                 print(f"  [{i+1}/{len(entries)}] {len(triples)} triples {label}", file=sys.stderr)
 
     cache_msg = f", {cache_hits} cache hits" if cache_hits else ""
+    skip_msg = f", {skipped_count} already stored (skipped)" if skipped_count else ""
     print(
         f"  Processed: {user_count} user messages, {assistant_count} assistant messages, "
-        f"{triple_count} knowledge triples{cache_msg}",
+        f"{triple_count} knowledge triples{cache_msg}{skip_msg}",
         file=sys.stderr,
     )
 

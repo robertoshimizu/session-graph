@@ -1,0 +1,7 @@
+{"type":"session","version":3,"id":"pi-sess-001","timestamp":"2026-01-15T10:00:00.000Z","cwd":"/tmp/demo"}
+{"type":"message","id":"pi-msg-1","parentId":null,"timestamp":"2026-01-15T10:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"How do I set up a FastAPI project with Pydantic models?"}]}}
+{"type":"message","id":"pi-msg-2","parentId":"pi-msg-1","timestamp":"2026-01-15T10:00:05.000Z","message":{"role":"assistant","model":"demo-model","content":[{"type":"text","text":"FastAPI uses Pydantic for data validation and serialization of request bodies."}]}}
+{"type":"message","id":"pi-tool-1","parentId":"pi-msg-2","timestamp":"2026-01-15T10:00:06.000Z","message":{"role":"toolResult","content":[{"type":"text","text":"ok"}]}}
+{"type":"message","id":"pi-msg-3","parentId":"pi-msg-2","timestamp":"2026-01-15T10:01:00.000Z","message":{"role":"user","content":[{"type":"text","text":"What about adding a PostgreSQL database with SQLAlchemy?"}]}}
+{"type":"message","id":"pi-msg-4","parentId":"pi-msg-3","timestamp":"2026-01-15T10:01:10.000Z","message":{"role":"assistant","model":"demo-model","content":[{"type":"text","text":"SQLAlchemy is the standard ORM for PostgreSQL in Python projects."}]}}
+{"type":"message","id":"pi-msg-5","parentId":"pi-msg-4","timestamp":"2026-01-15T10:01:30.000Z","message":{"role":"assistant","model":"demo-model","content":[{"type":"text","text":"Docker Compose can run the API and the database together."}]}}

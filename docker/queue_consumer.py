@@ -324,38 +324,31 @@ def process_message(body: bytes) -> None:
     def _run_devkg():
         nonlocal devkg_triple_count
 
-        # Claude Code sessions are ingested incrementally: only messages that
-        # are not yet in Fuseki are parsed, extracted and uploaded.
-        incremental = False
+        # Sessions are ingested incrementally: only messages that are not yet
+        # in Fuseki are parsed, extracted and uploaded.
         if "/cursor-sessions/" in container_path or ".cursor/projects" in container_path:
-            from pipeline.cursor_to_rdf import build_graph
+            from pipeline.cursor_to_rdf import build_graph, list_message_ids
         elif "/pi-sessions/" in container_path or ".pi/agent/sessions" in container_path:
-            from pipeline.pi_to_rdf import build_graph
+            from pipeline.pi_to_rdf import build_graph, list_message_ids
         elif "/codex-sessions/" in container_path or ".codex/sessions" in container_path:
-            from pipeline.codex_to_rdf import build_graph
+            from pipeline.codex_to_rdf import build_graph, list_message_ids
         else:
-            from pipeline.jsonl_to_rdf import build_graph
-            incremental = True
+            from pipeline.jsonl_to_rdf import build_graph, list_message_ids
 
-        from pipeline.load_fuseki import ensure_dataset, upload_turtle
+        from pipeline.load_fuseki import ensure_dataset, find_existing_message_ids, upload_turtle
 
         ensure_dataset(FUSEKI_URL, FUSEKI_DATASET, auth=FUSEKI_AUTH)
 
-        known_ids: set[str] = set()
-        if incremental:
-            from pipeline.jsonl_to_rdf import list_message_ids
-            from pipeline.load_fuseki import find_existing_message_ids
-
-            all_ids = list_message_ids(container_path)
-            # Raises if Fuseki cannot answer: a failed lookup must fail the job,
-            # never fall back to re-uploading the whole session.
-            known_ids = find_existing_message_ids(
-                FUSEKI_URL, FUSEKI_DATASET, all_ids, auth=FUSEKI_AUTH
-            )
-            log("INFO", f"  messages: {len(set(all_ids) - known_ids)} new, {len(known_ids)} already stored")
-            if all_ids and set(all_ids) <= known_ids:
-                log("DONE", "  devkg: no new messages, nothing uploaded")
-                return
+        all_ids = list_message_ids(container_path)
+        # Raises if Fuseki cannot answer: a failed lookup must fail the job,
+        # never fall back to re-uploading the whole session.
+        known_ids = find_existing_message_ids(
+            FUSEKI_URL, FUSEKI_DATASET, all_ids, auth=FUSEKI_AUTH
+        )
+        log("INFO", f"  messages: {len(set(all_ids) - known_ids)} new, {len(known_ids)} already stored")
+        if all_ids and set(all_ids) <= known_ids:
+            log("DONE", "  devkg: no new messages, nothing uploaded")
+            return
 
         if known_ids:
             graph = build_graph(
@@ -390,7 +383,8 @@ def process_message(body: bytes) -> None:
             log("DONE", f"  devkg: {devkg_triple_count} new triples uploaded")
         else:
             write_turtle_atomic(graph, output_file)
-            upload_turtle(FUSEKI_URL, FUSEKI_DATASET, str(output_file), auth=FUSEKI_AUTH)
+            if not upload_turtle(FUSEKI_URL, FUSEKI_DATASET, str(output_file), auth=FUSEKI_AUTH):
+                raise RuntimeError(f"Fuseki upload failed for {output_file.stem}")
             log("DONE", f"  devkg: {devkg_triple_count} triples -> {output_file}")
 
     _run_devkg()  # raises on failure — devkg failure is fatal for the job

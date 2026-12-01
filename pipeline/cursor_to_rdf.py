@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 
 from pipeline.common import (
+    DATA,
     DEVKG,
     PROV,
     add_triples_to_graph,
@@ -68,14 +69,51 @@ def _extract_text(content) -> str:
     return "\n".join(text_parts)
 
 
-def build_graph(jsonl_path: str, skip_extraction: bool = False, model=None, developer: str = "developer"):
-    """Parse a Cursor agent-transcript JSONL file and build an RDF graph."""
+def _session_id(path: Path) -> str:
+    """Session ID: the transcript's directory name in the UUID layout, else the file stem."""
+    if path.parent.name and path.parent.name != "agent-transcripts":
+        return path.parent.name
+    return path.stem
+
+
+def list_message_ids(jsonl_path: str) -> list[str]:
+    """Return the message IDs build_graph would assign, in file order."""
+    path = Path(jsonl_path).resolve()
+    session_id = _session_id(path)
+    ids = []
+    with open(path, "r") as f:
+        for line_num, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                raw = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if raw.get("role") not in ("user", "assistant"):
+                continue
+            msg = raw.get("message") if isinstance(raw.get("message"), dict) else {}
+            ids.append(raw.get("id") or msg.get("id") or f"{session_id}-L{line_num}")
+    return ids
+
+
+def build_graph(
+    jsonl_path: str,
+    skip_extraction: bool = False,
+    model=None,
+    developer: str = "developer",
+    known_message_ids: set[str] | None = None,
+):
+    """Parse a Cursor agent-transcript JSONL file and build an RDF graph.
+
+    known_message_ids: message IDs already stored in the triplestore. Those
+    messages get no node, no extraction and no triples; they are only tracked
+    so the next new message still links to the previous one as its parent.
+    None (the default) processes every message.
+    """
     g = create_graph()
     path = Path(jsonl_path).resolve()
-    session_id = path.stem
-    # Prefer parent directory name when it matches the UUID layout
-    if path.parent.name and path.parent.name != "agent-transcripts":
-        session_id = path.parent.name
+    session_id = _session_id(path)
 
     developer_uri = create_developer_node(g, developer)
 
@@ -134,9 +172,16 @@ def build_graph(jsonl_path: str, skip_extraction: bool = False, model=None, deve
     assistant_count = 0
     triple_count = 0
     cache_hits = 0
+    skipped_count = 0
     prev_uri = None
 
     for i, entry in enumerate(entries):
+        # Already in the triplestore: keep it as the next parent, add nothing
+        if known_message_ids is not None and entry["id"] in known_message_ids:
+            prev_uri = DATA[f"message/{entry['id']}"]
+            skipped_count += 1
+            continue
+
         role = entry["role"]
         full_text = entry["text"]
         msg_uri = create_message_node(
@@ -193,9 +238,10 @@ def build_graph(jsonl_path: str, skip_extraction: bool = False, model=None, deve
                 print(f"  [{i+1}/{len(entries)}] {len(triples)} triples {label}", file=sys.stderr)
 
     cache_msg = f", {cache_hits} cache hits" if cache_hits else ""
+    skip_msg = f", {skipped_count} already stored (skipped)" if skipped_count else ""
     print(
         f"  Processed: {user_count} user messages, {assistant_count} assistant messages, "
-        f"{triple_count} knowledge triples{cache_msg}",
+        f"{triple_count} knowledge triples{cache_msg}{skip_msg}",
         file=sys.stderr,
     )
     return g

@@ -1,0 +1,6 @@
+{"role":"user","message":{"content":[{"type":"text","text":"How do I set up a FastAPI project with Pydantic models?"}]}}
+{"role":"assistant","message":{"content":[{"type":"text","text":"FastAPI uses Pydantic for data validation and serialization of request bodies."},{"type":"tool_use","name":"read_file","input":{}}]}}
+{"type":"turn_ended","status":"completed"}
+{"role":"user","message":{"content":[{"type":"text","text":"What about adding a PostgreSQL database with SQLAlchemy?"}]}}
+{"role":"assistant","message":{"content":[{"type":"text","text":"SQLAlchemy is the standard ORM for PostgreSQL in Python projects."}]}}
+{"role":"assistant","message":{"content":[{"type":"text","text":"Docker Compose can run the API and the database together."}]}}
