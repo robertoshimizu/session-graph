@@ -22,3 +22,7 @@ feature/* → development → validation → main → production rebuild
 - Do not modify human-authored tests to make a change pass.
 - Do not commit generated outputs, caches, credentials, or runtime logs.
 - Update `CHANGELOG.md` for completed user-visible or architectural work.
+
+# Get acquainted
+
+- read README.md and CHANGELOG.md
