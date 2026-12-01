@@ -293,6 +293,39 @@ def _add_stored_wikidata_links(graph) -> None:
         graph.add((entity, OWL.sameAs, wikidata))
 
 
+_RESOLVER = None
+
+
+def _resolve_entities(graph):
+    """Merge or relate new entities to existing ones; non-fatal, like linking.
+
+    Returns the new entities to add to the index once the upload succeeds.
+    """
+    global _RESOLVER
+    if os.environ.get("DEVKG_SKIP_RESOLUTION", "").lower() in ("1", "true", "yes"):
+        return None
+    try:
+        from pipeline.entity_resolution import Resolver, summary
+
+        if _RESOLVER is None:
+            _RESOLVER = Resolver()
+        stats = _RESOLVER.resolve(graph)
+        log("INFO", f"  entity resolution: {summary(stats)}")
+        return stats["pending"]
+    except Exception as e:
+        log("WARN", f"  entity resolution failed (continuing): {e}")
+        return None
+
+
+def _remember_entities(pending) -> None:
+    if not pending or _RESOLVER is None:
+        return
+    try:
+        _RESOLVER.remember(pending)
+    except Exception as e:
+        log("WARN", f"  entity index update failed (continuing): {e}")
+
+
 def _keep_stored_labels(graph) -> None:
     """Make a new spelling of an entity already in Fuseki a skos:altLabel.
 
@@ -398,6 +431,8 @@ def process_message(body: bytes) -> None:
         else:
             graph = build_graph(container_path, skip_extraction=False, model=model)
 
+        resolved_entities = _resolve_entities(graph)
+
         if os.environ.get("DEVKG_SKIP_LINKING", "").lower() not in ("1", "true", "yes"):
             try:
                 from pipeline.link_entities import link_entities_into_graph
@@ -431,6 +466,8 @@ def process_message(body: bytes) -> None:
             if not upload_turtle(FUSEKI_URL, FUSEKI_DATASET, str(output_file), auth=FUSEKI_AUTH):
                 raise RuntimeError(f"Fuseki upload failed for {output_file.stem}")
             log("DONE", f"  devkg: {devkg_triple_count} triples -> {output_file}")
+
+        _remember_entities(resolved_entities)
 
     _run_devkg()  # raises on failure — devkg failure is fatal for the job
 
