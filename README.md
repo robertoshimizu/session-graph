@@ -51,7 +51,7 @@ From real-world usage across 1,537 sessions:
 | Knowledge triples extracted | 97,910 |
 | Distinct entities | ~12,000+ |
 | Wikidata-linked entities | ~5,000 (~33%) |
-| Curated predicates | 24 (with <1% `relatedTo` fallback) |
+| Curated predicates | 24 (`relatedTo` 0–4% of triples, depending on source) |
 | Platforms supported | 5 (Claude Code, ChatGPT, DeepSeek, Grok, Warp) |
 | Entity linking precision | 7/7 (agentic ReAct linker) |
 | Cost per 600 sessions | ~$0.60 (Vertex AI batch pricing) |
@@ -528,7 +528,7 @@ ex:triple-001 a devkg:KnowledgeTriple ;
 
 ### The 24 Predicates
 
-Closed-world design: the LLM is constrained to use only these predicates. Any deviation is fuzzy-matched to the closest one (fallback: `relatedTo`, kept under 1%).
+Closed-world design: the LLM is constrained to use only these predicates. A predicate outside the set is normalized for case and separators; anything still unknown falls back to `relatedTo`.
 
 | Category | Predicates |
 |----------|-----------|
@@ -612,7 +612,7 @@ The entire pipeline runs for less than $2 on a typical developer's full session 
 ## Key Design Decisions
 
 - **Assistant-only extraction**: Only assistant messages are sent to the LLM for triple extraction. User messages are short prompts with no extractable knowledge.
-- **Closed-world predicates**: The LLM is constrained to 24 predicates. The prompt includes wrong/correct examples to keep `relatedTo` fallback under 1%.
+- **Closed-world predicates**: The LLM is constrained to 24 predicates. The prompt includes wrong/correct examples to discourage the generic `relatedTo` (about 3% of triples from coding-agent sessions, under 0.5% from chat exports).
 - **Top-10 extraction cap**: Extracts at most 10 triples per message, prioritizing architectural decisions and technology choices over trivial details.
 - **Two-level entity filtering**: `is_valid_entity()` at extraction time + `is_linkable_entity()` before Wikidata linking. Rejects ~6% garbage (filenames, hex colors, CLI flags, ICD codes, DOM selectors, version strings). 48 whitelisted short terms bypass all filters.
 - **Frequency-based linking**: `--min-sessions 2` (default) only links entities appearing in 2+ sessions. ~77% of entities are single-session noise, dramatically reducing linking cost.
