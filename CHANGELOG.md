@@ -4,6 +4,9 @@ All notable changes to session-graph are documented here.
 
 ## [Unreleased]
 
+### Added
+- Import a completed Hexagon run with `pipeline.hexagon_to_rdf`. The parser keeps each answer paired with its prompt and only calls an extraction model with `--extract`.
+
 ### Changed
 - Triple extraction and Wikidata linking now use Langfuse. Traces include prompts, model replies, tool inputs and results, model usage, timings, and provenance. Credential values are redacted from the exported payloads.
 - Default Fireworks model is now `accounts/fireworks/models/glm-5p3-flash` for both triple extraction and Wikidata linking (`.env.example`, the linker's built-in default, the benchmark candidate list, README). It has not been run through the benchmark script yet.

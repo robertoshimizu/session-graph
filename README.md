@@ -138,6 +138,7 @@ Real-time Loops:
 | ChatGPT | `chatgpt_to_rdf.py` | JSON export | Production |
 | Codex | `codex_to_rdf.py` | JSONL (`~/.codex/sessions`) | Production |
 | Cursor | `cursor_to_rdf.py` | JSONL (`~/.cursor/projects/*/agent-transcripts`) | Production |
+| Hexagon | `hexagon_to_rdf.py` | One completed run via the optional Python SDK | Manual import |
 | VS Code Copilot | -- | JSON | Planned |
 
 All parsers produce the same RDF schema. Entities merge by label across platforms.
@@ -291,6 +292,23 @@ PYTHONUNBUFFERED=1 python -m pipeline.link_entities \
   --input output/**/*.ttl --output output/wikidata_links.ttl
 python -m pipeline.load_fuseki output/**/*.ttl --auth admin:admin
 ```
+
+### Import one Hexagon turn
+
+If you have the [Hexagon Python SDK](https://github.com/NexusFox88/Hexagon/releases/tag/sdk-v0.2.0)
+in this environment, copy the run ID from your local control plane and run:
+
+```bash
+python -m pipeline.hexagon_to_rdf "$RUN_ID" turn.ttl
+```
+
+The file includes the prompt and final answer. Keep it private. Two runs
+from one session share a session node, and each answer links back to its own
+question. Importing the same turn again reuses both message IDs.
+
+To extract triples, add `--extract`. This sends the answer to your configured
+model. Without that flag, the parser only reads the selected local run.
+For a client you already have, use `build_graph(run_id, client=client)`.
 
 ### Querying from Claude Code
 
